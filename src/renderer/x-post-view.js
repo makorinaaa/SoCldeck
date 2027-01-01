@@ -17,6 +17,15 @@
     return String(count);
   }
 
+  // 壊れた文字（単独のサロゲート）を含む値は URL にできない。例外にせず空を返し、リンクなしで表示する
+  function encodeUrlPart(value) {
+    try {
+      return encodeURIComponent(value || '');
+    } catch {
+      return '';
+    }
+  }
+
   function renderSegments(segments = []) {
     return segments.map(segment => {
       const text = escapeHtml(segment.text || '').replace(/\n/g, '<br>');
@@ -24,11 +33,13 @@
         const href = safeHttpsUrl(segment.url);
         return href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
       }
-      if (segment.type === 'mention' && segment.handle) {
-        return `<a href="https://x.com/${encodeURIComponent(segment.handle)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+      if (segment.type === 'mention') {
+        const handle = encodeUrlPart(segment.handle);
+        return handle ? `<a href="https://x.com/${handle}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
       }
-      if (segment.type === 'hashtag' && segment.tag) {
-        return `<a href="https://x.com/hashtag/${encodeURIComponent(segment.tag)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+      if (segment.type === 'hashtag') {
+        const tag = encodeUrlPart(segment.tag);
+        return tag ? `<a href="https://x.com/hashtag/${tag}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
       }
       return text;
     }).join('');
@@ -37,7 +48,7 @@
   function renderAvatar(author, size = 34) {
     const initials = escapeHtml((author.name || author.handle || '?').slice(0, 2).toUpperCase());
     const avatar = safeHttpsUrl(author.avatar);
-    return `<div class="av" style="width:${size}px;height:${size}px">${initials}${avatar ? `<img src="${escapeHtml(avatar)}" alt="" loading="lazy">` : ''}</div>`;
+    return `<div class="av" style="width:${size}px;height:${size}px">${initials}${avatar ? `<img src="${escapeHtml(avatar)}" alt="" loading="lazy" decoding="async">` : ''}</div>`;
   }
 
   function renderMedia(media = []) {
@@ -47,7 +58,7 @@
     if (photos.length) {
       const urls = photos.map(item => safeHttpsUrl(item.url)).filter(Boolean);
       html += `<div class="p-imgs n${Math.min(photos.length, 4)}" data-urls="${escapeHtml(JSON.stringify(urls))}">${photos.map((item, index) => (
-        `<img src="${escapeHtml(safeHttpsUrl(item.thumb) || safeHttpsUrl(item.url))}" alt="${escapeHtml(item.alt || '')}" loading="lazy" style="cursor:zoom-in" data-x-image-index="${index}">`
+        `<img src="${escapeHtml(safeHttpsUrl(item.thumb) || safeHttpsUrl(item.url))}" alt="${escapeHtml(item.alt || '')}" loading="lazy" decoding="async" style="cursor:zoom-in" data-x-image-index="${index}">`
       )).join('')}</div>`;
     }
     if (motion) {

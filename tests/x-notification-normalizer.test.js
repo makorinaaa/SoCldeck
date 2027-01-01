@@ -150,3 +150,115 @@ test('a notification without a readable time keeps the place X gave it', () => {
   assert.equal(notifications[2].indexedAt, '');
   assert.equal(notifications[2].sortAt, new Date(1790000002000).toISOString());
 });
+
+test('recognizes notification operations ending in Query', () => {
+  const at = name => timelineOperation(`https://x.com/i/api/graphql/abc/${name}`);
+  assert.equal(at('NotificationsTimelineQuery'), 'NotificationsTimeline');
+  assert.equal(at('NotificationsQuery'), 'Notifications');
+  assert.equal(at('BadgeCountQuery'), null);
+  assert.equal(timelineOperation('https://evil.example/i/api/graphql/abc/NotificationsTimelineQuery'), null);
+});
+
+test('reads notifications with the new field names, alone or in a module', () => {
+  const user = { user_results: { result: { rest_id: '3', core: { name: 'Bob', screen_name: 'bob' } } } };
+  const tweet = { __typename: 'Tweet', rest_id: '42', core: user, details: { full_text: 'hello', created_at_ms: 1790000001000 } };
+  const like = {
+    __typename: 'TimelineNotification', id: 'a', notification_icon: 'heart_icon', rich_message: { text: 'liked your post' },
+    template: { from_users: [user], target_objects: [{ tweet_results: { result: tweet } }] },
+  };
+  const result = normalizeCapturedResponse({ data: { viewer_v2: { timeline: { instructions: [{ __typename: 'TimelineAddEntries', entries: [
+    { entry_id: 'notification-a', sort_index: '1790000002000', content: { __typename: 'TimelineTimelineItem', item_content: like } },
+    { entry_id: 'notification-b', sort_index: '1790000001000', content: { __typename: 'TimelineTimelineModule', items: [
+      { item: { item_content: { __typename: 'TimelineTweet', tweet_results: { result: tweet } } } },
+    ] } },
+  ] }] } } } }, 'NotificationsTimelineQuery');
+  assert.deepEqual(plain(result.notifications.map(item => [item.reason, item.targetId, item.actorHandle, item.sortIndex, item.indexedAt])), [
+    ['like', '42', 'bob', '1790000002000', new Date(1790000002000).toISOString()],
+    ['mention', '42', 'bob', '1790000001000', new Date(1790000001000).toISOString()],
+  ]);
+  assert.equal(result.notifications[0].postText, 'hello');
+});
+
+test('ads never become mentions, whichever way X marks them', () => {
+  const tweet = id => ({ __typename: 'Tweet', rest_id: id, details: { full_text: `post ${id}`, created_at_ms: 1790000001000 },
+    core: { user_results: { result: { rest_id: '3', core: { name: 'Bob', screen_name: 'bob' } } } } });
+  const item = (id, extra = {}) => ({ __typename: 'TimelineTweet', tweet_results: { result: tweet(id) }, ...extra });
+  const single = (entry, itemContent) => ({ ...entry, content: { item_content: itemContent } });
+  const read = entries => normalizeCapturedResponse({ data: { timeline: { instructions: [{ entries }] } } }, 'NotificationsTimelineQuery')
+    .notifications.map(notification => notification.targetId);
+  assert.deepEqual(read([
+    single({ entry_id: 'notification-1' }, item('1')),
+    single({ entry_id: 'promoted-tweet-91' }, item('91')),
+    single({ entryId: 'promoted-tweet-92' }, item('92')),
+    single({ entry_id: 'tweet-93' }, item('93', { promoted_metadata: {} })),
+    single({ entry_id: 'tweet-94' }, item('94', { promotedMetadata: {} })),
+    { entry_id: 'module-1', content: { items: [
+      { entry_id: 'module-1-tweet-2', item: { item_content: item('2') } },
+      { entry_id: 'module-1-promoted-tweet-95', item: { item_content: item('95') } },
+      { entryId: 'promoted-tweet-96', item: { itemContent: item('96') } },
+      { item: { item_content: item('97', { promoted_metadata: {} }) } },
+    ] } },
+  ]), ['1', '2']);
+  // 広告だけの応答も読めた応答なので、ページの読み取りへ切り替えない
+  assert.deepEqual(read([single({ entry_id: 'promoted-tweet-91' }, item('91'))]), []);
+
+  const entry = (entryId, id, extra = {}) => ({ entryId, sortIndex: '1', content: { item: { content: { tweet: { id, ...extra } } } } });
+  const adaptive = normalizeCapturedResponse({
+    globalObjects: {
+      users: { 3: { screen_name: 'bob', name: 'Bob' } },
+      tweets: Object.fromEntries(['1', '91', '92'].map(id => [id, { user_id_str: '3', full_text: id }])),
+    },
+    timeline: { instructions: [null, { addEntries: { entries: [
+      entry('notification-1', '1'), entry('promoted-tweet-91', '91'), entry('tweet-92', '92', { promotedMetadata: {} }),
+    ] } }] },
+  }, 'NotificationsRest');
+  assert.deepEqual(adaptive.notifications.map(notification => notification.targetId), ['1']);
+});
+
+test('a malformed notification does not cost the others', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const json = graphqlNotifications([{ id: 'broken' }, { id: 'kept', timestamp_ms: 1790000003000 }]);
+  const { entries } = json.data.viewer_v2.user_results.result.notification_timeline.timeline.instructions[0];
+  entries[0].content.itemContent.rich_message.text = { toString: null, valueOf: null };
+  entries.push(null, { content: { items: {} } });
+  assert.deepEqual(normalizeCapturedResponse(json, 'NotificationsTimeline').notifications.map(item => item.id), ['kept']);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
+test('a notification with values that cannot become text does not cost the others', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const unreadable = Object.create(null);
+  const json = graphqlNotifications([{ id: 'kept', timestamp_ms: 1790000003000 }]);
+  const { entries } = json.data.viewer_v2.user_results.result.notification_timeline.timeline.instructions[0];
+  const [kept] = entries;
+  const variant = (entry, item) => ({ ...kept, ...entry, content: { itemContent: { ...kept.content.itemContent, ...item } } });
+  entries.push(
+    variant({ entryId: unreadable, sortIndex: unreadable }, { id: 'no-entry-id' }),
+    variant({}, { id: unreadable, notification_icon: unreadable, timestamp_ms: unreadable, notification_url: { url: unreadable } }),
+    variant({}, { id: 'odd-name', template: { from_users: [{ user_results: { result: { core: { screen_name: 'bob', name: 5 } } } }] } }),
+    null,
+  );
+  const { notifications } = normalizeCapturedResponse(json, 'NotificationsTimelineQuery');
+  assert.equal(notifications.length, 4);
+  for (const item of notifications) {
+    for (const name of ['id', 'targetId', 'actorName', 'actorHandle', 'sortIndex', 'indexedAt', 'sortAt']) assert.equal(typeof item[name], 'string', name);
+  }
+  assert.equal(notifications.find(item => item.id === 'odd-name').actorName, 'bob');
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+test('the older REST format skips only the notification it cannot read', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const unreadable = Object.create(null);
+  const entry = (id, extra = {}) => ({ entryId: `notification-${String(id)}`, sortIndex: '1', content: { item: { content: { tweet: { id } } } }, ...extra });
+  const broken = { entryId: 'x', sortIndex: '1', content: { item: { content: { tweet: { id: unreadable } } } } };
+  const { notifications } = normalizeCapturedResponse({
+    globalObjects: {
+      users: { 3: { screen_name: 'bob', name: 7, profile_image_url_https: unreadable }, 4: { screen_name: 9 } },
+      tweets: { 1: { user_id_str: '3', full_text: 'hi', created_at: unreadable }, 2: { user_id_str: '4', full_text: 'hi' } },
+    },
+    timeline: { instructions: [{ addEntries: { entries: [broken, entry('1', { entryId: unreadable, sortIndex: unreadable }), entry('2'), null] } }] },
+  }, 'NotificationsRest');
+  assert.deepEqual(plain(notifications.map(item => [item.targetId, item.actorName, item.avatar, item.sortIndex, item.indexedAt])), [['1', 'bob', '', '', '']]);
+  assert.equal(warn.mock.callCount(), 1);
+});

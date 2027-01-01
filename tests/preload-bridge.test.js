@@ -9,15 +9,17 @@ const preloadPath = path.join(projectRoot, 'src/preload.js');
 
 function loadPreloadBridge() {
   const invoked = [];
+  const invocations = [];
   let exposed = null;
   const fakeElectron = {
     contextBridge: { exposeInMainWorld: (_, api) => { exposed = api; } },
     ipcRenderer: {
-      invoke: channel => { invoked.push(channel); return Promise.resolve(null); },
+      invoke: (channel, ...args) => { invoked.push(channel); invocations.push([channel, ...args]); return Promise.resolve(null); },
       on() {},
       removeListener() {},
     },
-    webUtils: { getPathForFile: () => '' },
+    // 選択された File（name を持つもの）からだけパスが分かる
+    webUtils: { getPathForFile: file => (file?.name || typeof file === 'string' ? 'C:\\media\\clip.mp4' : '') },
   };
   const originalLoad = Module._load;
   Module._load = function load(request, ...rest) {
@@ -31,7 +33,7 @@ function loadPreloadBridge() {
     Module._load = originalLoad;
     delete require.cache[preloadPath];
   }
-  return { api: exposed, invoked };
+  return { api: exposed, invoked, invocations };
 }
 
 function invokedChannels() {
@@ -69,4 +71,27 @@ test('the main process registers no handler the bridge cannot reach', () => {
   const channels = invokedChannels();
   const unreachable = [...mainHandlers()].filter(channel => !channels.has(channel));
   assert.deepEqual(unreachable, []);
+});
+
+test('the video attachment bridge passes only a page id and tokens', async () => {
+  const { api, invocations } = loadPreloadBridge();
+  await api.attachXVideoFile(7, 'file-token', 'submission-token', 'extra');
+  await api.attachXVideoFile('invalid', null);
+  await api.trimVideo('file-token', 1, '2', null);
+  await api.trimVideo({ filePath: 'C:\\secret.mp4' }, 1, 2, 3);
+  assert.deepEqual(invocations, [
+    ['x-attach-video-file', 7, 'file-token', 'submission-token'],
+    ['x-attach-video-file', -1, '', ''],
+    ['trim-video', { token: 'file-token', startSec: 1, endSec: 2, durationSec: 0 }],
+    ['trim-video', { token: '[object Object]', startSec: 1, endSec: 2, durationSec: 3 }],
+  ]);
+});
+
+test('registers a video by the path of the chosen File, never by a path the page names', async () => {
+  const { api, invocations } = loadPreloadBridge();
+  await api.registerVideoFile({ name: 'clip.mp4', path: 'C:\\secret.mp4' });
+  assert.deepEqual(invocations, [['register-video-file', 'C:\\media\\clip.mp4']]);
+  // 画面が自分で作った File にはパスがない
+  assert.equal(await api.registerVideoFile({}), null);
+  assert.equal(invocations.length, 1);
 });

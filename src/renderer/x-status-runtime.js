@@ -1,13 +1,16 @@
 (function (global) {
   // Owns one hidden X WebView per account for status pages. Opening a post, liking,
   // reposting and replying all happen there through X's own page, one at a time.
+  // 投稿ページは1つで数百MBを使うので、使い終わったら早めに閉じる
+  const IDLE_MS = 45 * 1000;
+
   function createXStatusRuntime({
     documentRef = global.document,
     getHost = () => documentRef.getElementById('x-status-readers'),
     getPreloadPath = () => '',
     tap,
     scripts = global.SocialDeckXStatusActions,
-    idleMs = 3 * 60 * 1000,
+    idleMs = IDLE_MS,
     setTimeoutFn = (...args) => global.setTimeout?.(...args),
     clearTimeoutFn = (...args) => global.clearTimeout?.(...args),
   } = {}) {

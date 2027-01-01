@@ -29,6 +29,8 @@
     clearTimeoutFn = global.clearTimeout,
     now = () => Date.now(),
     isBusy = () => false,
+    // 止めているアカウント（X が制限・本人確認を求めたとき）なら、その理由の Error。止めていなければ null
+    pauseErrorOf = () => null,
     createRefreshScript = null,
     getAccountId = async () => null,
     confirmAction = () => true,
@@ -59,6 +61,7 @@
       tap,
       isAuthenticated,
       isBusy,
+      pauseErrorOf,
       createRefreshScript,
       intents,
       log,
@@ -79,6 +82,7 @@
       log,
       confirmAction,
       isBusy,
+      pauseErrorOf,
       createToggleScript,
       // Reactions use the account's home page (a list page is not kept at hand for them).
       getReader: partition => readers.get(partition),
@@ -425,6 +429,7 @@
       webview.src = 'https://x.com/i/flow/login';
       column.login = webview;
       column.signature = null;
+      view.release(column);
       column.host.innerHTML = '';
       column.host.classList?.add('x-native-login-host');
       column.host.appendChild(webview);
@@ -483,6 +488,7 @@
       const column = columns.get(id);
       if (!column) return;
       column.login?.remove();
+      view.release(column);
       columns.delete(id);
       column.host.removeEventListener('click', column.onClick);
       column.host.removeEventListener('keydown', column.handleKeyDown);
@@ -506,6 +512,7 @@
       readers.all().forEach(reader => {
         if (partition && reader.partition !== partition) return;
         reader.posts = [];
+        reader.lastBadge = null;
         accountIds.delete(reader.partition);
         detail.forget(reader.partition);
         renderReader(reader);
@@ -519,9 +526,21 @@
       return { readersReloaded, statusReadersDisposed };
     }
 
+    // 使っていないページをすぐに閉じる（メモリ整理）。閉じた数を返す
+    function sleepIdle() {
+      return readers.sleepIdle();
+    }
+
+    // ウィンドウが隠れている間は、使っていないページを早めに閉じる
+    function setWindowHidden(hidden) {
+      readers.setWindowHidden(hidden);
+      if (hidden) statusRuntime?.disposeAll?.();
+    }
+
     function getMemoryStats() {
       return {
         readers: readers.count(),
+        sleepingReaders: readers.countAsleep(),
         posts: readers.all().reduce((total, reader) => total + reader.posts.length, 0),
         statusReaders: statusRuntime?.count?.() || 0,
       };
@@ -535,12 +554,15 @@
       getPendingReaction: reactions.getPendingReaction,
       has: id => columns.has(id) || notifications.has(id),
       hasNotificationColumn: partition => notifications.hasPartition(partition),
+      hasReader: partition => readers.forPartition(partition).length > 0,
+      isReaderAsleep: readers.isAsleep,
       loadMore,
       mount,
       mountNotifications: options => {
         loadAccountId(options.partition);
         return notifications.mount(options);
       },
+      openHomePageForPosting: readers.openForPosting,
       openPost: detail.open,
       openPostFrom: detail.openFrom,
       readNotificationBadge: readers.readNotificationBadge,
@@ -549,6 +571,8 @@
       refreshPartition,
       rerenderAll: rerenderEverything,
       scrollTop,
+      setWindowHidden,
+      sleepIdle,
       setNotifications: (partition, items) => notifications.setItems(partition, items),
       switchTimeline: readers.switchTimeline,
       trim,

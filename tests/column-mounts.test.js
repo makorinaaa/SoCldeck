@@ -64,6 +64,8 @@ test('mounts an X WebView Column with its loading cover', async () => {
   assert.equal(shell.kind, 'x');
   assert.equal(shell.title, 'Title');
   assert.equal(shell.subtitle, 'Sub');
+  // The account is known to the Column, so pausing it stops this Column's refreshes too
+  assert.deepEqual(shell.metadata, { partition: 'persist:x-1' });
   assert.deepEqual(shell.actions.map(action => action.type || action), ['collapse', 'back', 'refresh', 'settings', 'remove']);
   const [request] = calls.xWebView;
   assert.equal(request.partition, 'persist:x-1');

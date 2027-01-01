@@ -18,16 +18,49 @@
     clearTimeoutFn = global.clearTimeout,
     notificationCapture = null,
     now = () => Date.now(),
+    // 止めているアカウントでは、自動の更新・読み込み直しをしない（利用者が開く・再試行する操作は受け付ける）
+    isPaused = () => false,
+    // ネイティブ版ホームの画面外のページを、投稿に使えるように開く。カラムがないアカウントでは null、
+    // 開けなければ例外。渡されていれば、画面外のページは必ずこれで準備ができたことを確かめてから使う
+    openHomePageForPosting = null,
   } = {}) {
     let accounts = [];
     let postingDepth = 0;
     const reloadQueue = new Set();
     const silentReloading = new Set();
     const notificationReads = new Set();
+    // 投稿に使っているページ。投稿が終わるまで、使っていないページとして片付けない
+    const composing = new Set();
     const extractedReaders = new WeakSet();
     // Accounts where pressing X's Notifications tab did not bring new data: those reload.
     const inPageRefreshMisses = new Map();
     const MAX_IN_PAGE_REFRESH_MISSES = 2;
+    // 通知専用のページと、通知の取得を登録した WebContents の番号
+    const captureIds = new WeakMap();
+    const removedReaders = new WeakSet();
+
+    // 通知専用のページを閉じる。取得の登録を外してから取り除く
+    function removeReader(webview) {
+      if (!webview || removedReaders.has(webview)) return;
+      removedReaders.add(webview);
+      if (captureIds.has(webview)) notificationCapture?.detach?.(captureIds.get(webview));
+      captureIds.delete(webview);
+      webview.remove();
+    }
+
+    const isInUse = webview => notificationReads.has(webview) || composing.has(webview);
+
+    // アカウントの通知専用のページを閉じる。使っている間は閉じない（force なら閉じる）。閉じたら true
+    function releaseNotificationReader(partition, { force = false } = {}) {
+      let released = false;
+      documentRef.querySelectorAll('webview').forEach(webview => {
+        if (!/^x-notif-reader-\d+$/.test(webview.id || '') || webview.partition !== partition) return;
+        if (removedReaders.has(webview) || (!force && isInUse(webview))) return;
+        removeReader(webview);
+        released = true;
+      });
+      return released;
+    }
 
     function syncAccounts(nextAccounts = []) {
       accounts = nextAccounts.map((account, index) => ({
@@ -39,7 +72,7 @@
         const match = /^x-notif-reader-(\d+)$/.exec(webview.id || '');
         if (!match) return;
         const account = accounts[Number(match[1])];
-        if (!account || webview.partition !== account.partition) webview.remove();
+        if (!account || webview.partition !== account.partition) removeReader(webview);
       });
     }
 
@@ -51,6 +84,11 @@
 
     function getWebView(id) {
       return documentRef.getElementById(`wv-${id}`);
+    }
+
+    function isColumnPaused(id) {
+      const partition = getWebView(id)?.partition;
+      return Boolean(partition && isPaused(partition));
     }
 
     function getColumn(id) {
@@ -219,14 +257,16 @@
       const webview = getWebView(id);
       if (!webview) return false;
       const targetUrl = getCanonicalUrl(id) || originalUrl || webview.src;
-      if (webview.src === targetUrl) await reload(id);
+      if (webview.src === targetUrl) await reload(id, { userRequested: true });
       else await webview.loadURL(targetUrl);
       return true;
     }
 
-    async function reload(id, { silent = true } = {}) {
+    // userRequested: 利用者の操作による読み込み直し。自動の更新だけを、止めているアカウントで飛ばす
+    async function reload(id, { silent = true, userRequested = !silent } = {}) {
       const webview = getWebView(id);
       if (!webview) return { status: 'unavailable' };
+      if (!userRequested && isColumnPaused(id)) return { status: 'paused' };
       if (postingDepth > 0) {
         reloadQueue.add(id);
         return { status: 'queued' };
@@ -262,6 +302,7 @@
     async function refreshNavigation(id, destination = 'home') {
       const webview = getWebView(id);
       if (!webview || webview.style.display === 'none') return 'unavailable';
+      if (isColumnPaused(id)) return 'paused';
       if (postingDepth > 0) {
         reloadQueue.add(id);
         return 'queued';
@@ -285,7 +326,7 @@
         const result = await refreshNavigation(id, destination);
         const accepted = new Set([
           'home-clicked', 'notifications-clicked', 'banner-clicked',
-          'deferred', 'not-following', 'interaction-open', 'queued',
+          'deferred', 'not-following', 'interaction-open', 'queued', 'paused',
         ]);
         return accepted.has(result) ? { status: result } : reload(id);
       }));
@@ -293,7 +334,8 @@
 
     async function flushReloadQueue() {
       if (postingDepth > 0 || reloadQueue.size === 0) return [];
-      const ids = [...reloadQueue];
+      // 予約した後に止められたアカウントの分は、更新せずに捨てる（再開すると自動更新が動き直す）
+      const ids = [...reloadQueue].filter(id => !isColumnPaused(id));
       reloadQueue.clear();
       return refreshIds(ids);
     }
@@ -308,17 +350,19 @@
       }
     }
 
-    function findComposeWebView(accountId) {
-      const account = findAccount(accountId);
-      if (!account) return null;
+    // home: 表示中の X のホームのカラム
+    // reader: ネイティブ版ホームの画面外のページ。読み込めているとは限らない
+    // fallback: 投稿欄がないことの多い、ほかの X のカラム
+    function findComposeWebViews(partition) {
       let home = null;
       let fallback = null;
       let reader = null;
       documentRef.querySelectorAll('webview').forEach(webview => {
-        if (webview.partition !== account.partition) return;
+        if (webview.partition !== partition) return;
         const source = webview.src || '';
         // A status page's composer is a reply box: it must never receive a normal post.
-        if (/^x-status-reader-/.test(webview.id || '')) return;
+        // 通知専用のページには投稿欄がなく、投稿の途中で閉じられることもある
+        if (/^x-(?:status|notif)-reader-/.test(webview.id || '')) return;
         // A native Home column's hidden reader can post when no visible X column exists.
         if (/^x-home-reader-/.test(webview.id || '')) {
           if (/x\.com|twitter\.com/.test(source)) reader = webview;
@@ -328,13 +372,32 @@
         else if (!fallback && /x\.com|twitter\.com/.test(source)) fallback = webview;
       });
       // Home pages have X's composer; other X pages (notifications, search) usually do not.
-      return home || reader || fallback;
+      return { home, reader, fallback };
+    }
+
+    // 投稿するページを決める。ネイティブ版ホームのページは使っていないと閉じているので、開き直して待つ
+    async function resolveComposeWebView(accountId) {
+      const account = findAccount(accountId);
+      if (!account) return null;
+      const { home, reader, fallback } = findComposeWebViews(account.partition);
+      if (home) return home;
+      // 画面外のページは、URL が X でも読み込みに失敗していることがあるので、そのままは使わない
+      const ready = openHomePageForPosting ? await openHomePageForPosting(account.partition) : reader;
+      return ready || fallback;
     }
 
     async function executeCompose(delivery, context, execute) {
-      const webview = findComposeWebView(delivery.accountId);
-      if (!webview) throw new Error('X compose delivery requires a Home Column');
-      return withPosting(() => execute(delivery, { ...context, webview }));
+      // ページを開き直すのを待つ間も投稿中として扱い、ほかの更新やスリープに割り込ませない
+      return withPosting(async () => {
+        const webview = await resolveComposeWebView(delivery.accountId);
+        if (!webview) throw new Error('X compose delivery requires a Home Column');
+        composing.add(webview);
+        try {
+          return await execute(delivery, { ...context, webview });
+        } finally {
+          composing.delete(webview);
+        }
+      });
     }
 
     async function refreshAccount(accountId) {
@@ -436,13 +499,13 @@
       const id = `x-notif-reader-${account.index}`;
       const visible = forceHidden ? null : findVisibleNotificationWebView(account.partition);
       if (visible) {
-        documentRef.getElementById(id)?.remove();
+        removeReader(documentRef.getElementById(id));
         return visible;
       }
       if (!host || !isElectron || account.loginPending) return null;
       let webview = documentRef.getElementById(id);
       if (webview && webview.partition !== account.partition) {
-        webview.remove();
+        removeReader(webview);
         webview = null;
       }
       if (webview) return webview;
@@ -462,9 +525,16 @@
             return;
           }
           webview.dataset.sdTapped = 'pending';
-          notificationCapture.attach(webview.getWebContentsId(), account.partition)
+          const webContentsId = webview.getWebContentsId();
+          notificationCapture.attach(webContentsId, account.partition)
             .catch(() => false)
-            .then(() => {
+            .then(attached => {
+              // 接続を待つ間に閉じられた
+              if (removedReaders.has(webview)) {
+                notificationCapture.detach?.(webContentsId);
+                return;
+              }
+              if (attached) captureIds.set(webview, webContentsId);
               webview.dataset.sdTapped = 'true';
               webview.loadURL('https://x.com/notifications').catch(() => {});
             });
@@ -478,12 +548,13 @@
       return webview;
     }
 
-    function disposeNotificationReaders() {
+    // すべてのアカウントの通知専用のページを閉じる。使っている間は閉じない（force なら閉じる）。閉じた数を返す
+    function disposeNotificationReaders({ force = false } = {}) {
       let disposed = 0;
       documentRef.querySelectorAll('webview').forEach(webview => {
         if (!/^x-notif-reader-\d+$/.test(webview.id || '')) return;
-        if (notificationReads.has(webview)) return;
-        webview.remove();
+        if (removedReaders.has(webview) || (!force && isInUse(webview))) return;
+        removeReader(webview);
         disposed += 1;
       });
       return disposed;
@@ -525,9 +596,14 @@
       if (!webview) return [];
       const hiddenReader = /^x-notif-reader-\d+$/.test(webview.id || '');
       notificationReads.add(webview);
+      // 読む間にアカウントを消した・止めたら、閉じたページの内容は使わない
+      const assertOpen = () => {
+        if (removedReaders.has(webview)) throw new Error('Xの通知ページを閉じたため、取得を中止しました');
+      };
       try {
         if (hiddenReader && refreshReader && extractedReaders.has(webview)) {
           const refreshed = await refreshInPage(webview, account.partition, since);
+          assertOpen();
           if (refreshed) return refreshed;
           // A retained reader needs a refresh; a new reader is already navigating via src.
           // reload() has no loadURL promise that can reject on X's client redirects.
@@ -537,6 +613,7 @@
           await ready;
         }
         await waitUntilReady(webview, 'X通知ページを読み込めませんでした');
+        assertOpen();
         const currentUrl = webview.getURL?.() || webview.src || '';
         if (/\/i\/flow\/login|\/login(?:[/?#]|$)/.test(currentUrl)) {
           throw Object.assign(new Error('Xへのログインが必要です'), { code: 'X_LOGIN_REQUIRED' });
@@ -545,6 +622,7 @@
         if (source !== 'page') {
           // X's data (with post ids) once it is known to arrive; the page text otherwise.
           const captured = await notificationCapture.wait(account.partition, since, source === 'captured' ? 8000 : 4000);
+          assertOpen();
           if (captured) {
             extractedReaders.add(webview);
             return captured;
@@ -557,11 +635,12 @@
           }
         }
         const items = await webview.executeJavaScript(script) || [];
+        assertOpen();
         extractedReaders.add(webview);
         return items;
       } finally {
         notificationReads.delete(webview);
-        if (hiddenReader && !retainReader) webview.remove();
+        if (hiddenReader && !retainReader) removeReader(webview);
       }
     }
 
@@ -579,6 +658,8 @@
 
       await waitUntilReady(webview, 'X通知カラムを読み込めませんでした');
       if (webview.getURL?.() !== notificationUrl) await webview.loadURL(notificationUrl);
+      // 項目を押してはいけないとき（X の自動化機能を使わない設定など）は通知ページを開くだけ
+      if (!activationScript) return { status: 'page-only' };
       const activated = await webview.executeJavaScript(activationScript);
       return { status: activated ? 'opened' : 'not-found' };
     }
@@ -586,6 +667,7 @@
     return {
       back,
       disposeNotificationReaders,
+      releaseNotificationReader,
       disposeColumn,
       executeCompose,
       getMemoryStats,

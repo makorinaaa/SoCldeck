@@ -64,6 +64,16 @@
     return posts.map((post, index) => ({ ...post, local: true, sortIndex: String(top + BigInt(posts.length - index)) }));
   }
 
+  // 取り直すと並びが変わる一覧（おすすめ）の続き。表示済みのいちばん古い投稿の下に、届いた順で置く
+  function placeBelow(posts, existing) {
+    const bottom = existing.reduce((min, post) => {
+      const value = sortValue(post);
+      return min === null || value < min ? value : min;
+    }, null);
+    if (bottom === null) return posts;
+    return posts.map((post, index) => ({ ...post, sortIndex: String(bottom - BigInt(index + 1)) }));
+  }
+
   // The shape SocialDeck's mute rules read (shared with Bluesky).
   function toMuteShape(post) {
     const quoted = post.quoted;
@@ -89,6 +99,7 @@
     MAX_POSTS,
     compareSortIndex,
     mergePosts,
+    placeBelow,
     placeOnTop,
     reconcileFirstPage,
     sortValue,

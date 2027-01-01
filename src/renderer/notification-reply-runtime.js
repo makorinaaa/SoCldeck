@@ -31,7 +31,16 @@
     return null;
   }
 
-  function createNotificationReplyRuntime({ documentRef = global.document, getAccounts, getPreloadPath, getBlueskyAccount = () => null, getActivationScript } = {}) {
+  // activationBlockedReason(partition): X の通知ページで対象の項目をスクリプトで押してはいけないときの理由
+  // （X の自動化機能を使わない設定・アカウントを止めているとき）。そのときは通知ページを表示するだけにする
+  function createNotificationReplyRuntime({
+    documentRef = global.document,
+    getAccounts,
+    getPreloadPath,
+    getBlueskyAccount = () => null,
+    getActivationScript,
+    activationBlockedReason = () => null,
+  } = {}) {
     const panel = documentRef.getElementById('notif-reply-panel');
     const host = documentRef.getElementById('notif-reply-host');
     const title = documentRef.getElementById('notif-reply-title');
@@ -68,6 +77,11 @@
           status.textContent = '';
           if (needsActivation && !activated) {
             activated = true;
+            const blocked = activationBlockedReason(partition);
+            if (blocked) {
+              status.textContent = `${blocked}。表示中の通知ページから確認できます。`;
+              return;
+            }
             try {
               const script = getActivationScript?.(item);
               if (!script || !await webview.executeJavaScript(script)) {

@@ -209,12 +209,12 @@ test('reports a memory cleanup result and interval change', async () => {
     documentRef,
     clear: async () => ({
       after: { host: null },
-      runtimeCleanup: { blueskyItemsRemoved: 40, xNotificationReadersDisposed: 1 },
+      runtimeCleanup: { blueskyItemsRemoved: 40, xNotificationReadersDisposed: 1, xNativeReadersSlept: 2 },
     }),
   });
 
   await runtime.clearMemoryNow(true);
-  assert.equal(calls.toasts.at(-1), 'メモリを整理しました（投稿40件・Reader 1個を解放）');
+  assert.equal(calls.toasts.at(-1), 'メモリを整理しました（投稿40件・Reader 3個を解放）');
 
   runtime.applyMemoryInterval(60 * 60000);
   assert.deepEqual(calls.memoryIntervals, [3600000]);

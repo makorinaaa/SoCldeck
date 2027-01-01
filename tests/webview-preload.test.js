@@ -198,3 +198,44 @@ test('the new-posts fallback search skips the buttons inside posts', () => {
   assert.deepEqual(selectors, [preload.NEW_POSTS_BUTTON_SELECTOR]);
   assert.match(preload.NEW_POSTS_BUTTON_SELECTOR, /:not\(article /);
 });
+
+test('clicks the new-posts button only after SocialDeck allows X automation for this page', () => {
+  let clicks = 0;
+  let onMutation = null;
+  const listeners = new Map();
+  const timers = [];
+  const banner = { click: () => { clicks += 1; } };
+  const windowLike = {
+    addEventListener() {},
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    MutationObserver: class { constructor(fn) { onMutation = fn; } observe() {} },
+  };
+  const documentLike = {
+    readyState: 'complete',
+    documentElement: { scrollTop: 500 },
+    addEventListener() {},
+    querySelector: selector => (selector === '[data-testid$="-newTweetsButton"]' ? banner : null),
+    querySelectorAll: () => [],
+  };
+  const ipcRendererLike = { sendToHost() {}, on: (channel, fn) => listeners.set(channel, fn) };
+  const mutate = () => {
+    onMutation();
+    timers.splice(0).forEach(fn => fn());
+  };
+
+  assert.equal(preload.bootstrap({ windowLike, documentLike, locationLike: { hostname: 'x.com' }, ipcRendererLike }), true);
+  mutate();
+  assert.equal(clicks, 0, 'not before SocialDeck tells the page');
+
+  // The permission may arrive after the page loaded: the button showing then is pressed at once
+  listeners.get('socialdeck-x-automation')({}, { allowed: true });
+  assert.equal(clicks, 1);
+  mutate();
+  assert.equal(clicks, 2);
+
+  // Turned off (not agreed, or the account is paused)
+  listeners.get('socialdeck-x-automation')({}, { allowed: false });
+  mutate();
+  assert.equal(clicks, 2);
+});

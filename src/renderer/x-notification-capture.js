@@ -2,6 +2,9 @@
   // Keeps the notifications X's own notification page fetched, per account. The hidden
   // notification reader is tapped like the home reader, so the notification center reads
   // X's data (with post ids) instead of the page's text.
+  //
+  // partition は次のアカウントが使い回す。forget はアカウントの世代を進め、それまでに開いたページの登録を外す。
+  // 前の世代のページから後で応答が届いても、受け取らない。
   function createXNotificationCapture({
     tap,
     now = () => Date.now(),
@@ -17,12 +20,17 @@
     // After this many loads without recognizable data, an account keeps reading the page.
     const MAX_MISSES = 2;
     const MAX_ITEMS = 100;
-    const partitions = new Map();
+    // ページ（webContentsId）ごとの、アカウントと登録したときの世代
+    const registrations = new Map();
     const latest = new Map();
     const waiters = new Map();
     const misses = new Map();
     // Loads in a row that brought no X data for an account that used to receive it.
     const captureMisses = new Map();
+    // forget した回数（アカウントごと・全体）
+    const forgotten = new Map();
+    let allForgotten = 0;
+    const generationOf = partition => `${allForgotten}:${forgotten.get(partition) || 0}`;
     let capturedSources = {};
     try { capturedSources = JSON.parse(storage?.getItem(SOURCE_KEY) || '{}') || {}; } catch {}
 
@@ -54,8 +62,10 @@
     }
 
     tap.onCaptured(payload => {
-      const partition = partitions.get(payload?.webContentsId);
-      if (!partition || payload.operation !== 'Notifications' || !Array.isArray(payload.notifications)) return;
+      const registration = registrations.get(payload?.webContentsId);
+      if (!registration || registration.generation !== generationOf(registration.partition)) return;
+      const { partition } = registration;
+      if (payload.operation !== 'Notifications' || !Array.isArray(payload.notifications)) return;
       const current = latest.get(partition);
       if (payload.requestCursor && !current) return;
       const items = payload.requestCursor
@@ -71,13 +81,23 @@
     });
 
     async function attach(webContentsId, partition) {
+      const generation = generationOf(partition);
       const attached = await Promise.resolve(tap.attach(webContentsId)).catch(() => false);
-      if (attached) partitions.set(webContentsId, partition);
+      if (attached && generation !== generationOf(partition)) {
+        // 接続を待つ間に、アカウントを消した・止めた
+        detachTap(webContentsId);
+        return false;
+      }
+      if (attached) registrations.set(webContentsId, { partition, generation });
       return attached;
     }
 
+    function detachTap(webContentsId) {
+      Promise.resolve(tap.detach?.(webContentsId)).catch(() => {});
+    }
+
     function detach(webContentsId) {
-      partitions.delete(webContentsId);
+      registrations.delete(webContentsId);
     }
 
     // Raw items in the shape the notification center reads from the page, plus the post id.
@@ -174,7 +194,25 @@
       return entry ? toRawItems(entry.items) : null;
     }
 
+    // Without a partition, every account is forgotten.
     function forget(partition = null) {
+      if (partition) forgotten.set(partition, (forgotten.get(partition) || 0) + 1);
+      else allForgotten += 1;
+      [...registrations].forEach(([webContentsId, registration]) => {
+        if (partition && registration.partition !== partition) return;
+        registrations.delete(webContentsId);
+        detachTap(webContentsId);
+      });
+      clearData(partition);
+      // 待っている取得は、前のアカウントの通知を待ち続けずに「届かなかった」で終わる
+      (partition ? [partition] : [...waiters.keys()]).forEach(key => {
+        const waiting = waiters.get(key) || [];
+        waiters.delete(key);
+        waiting.splice(0).forEach(resolve => resolve());
+      });
+    }
+
+    function clearData(partition) {
       if (partition) {
         latest.delete(partition);
         misses.delete(partition);

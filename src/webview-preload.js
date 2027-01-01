@@ -352,14 +352,28 @@ function installImageClickInterception(documentLike, windowLike, ipcRendererLike
   documentLike.addEventListener('click', handler, true);
 }
 
-function runDomMaintenance(documentLike, windowLike) {
+// 新着ボタンを押すのは X のページのスクリプト操作にあたる。X の自動化機能に同意していて、
+// アカウントを止めていないと Main が知らせたときだけ押す（知らせが届くまでは押さない）。
+// 知らせはページの読み込みの後に届くことがあるので、許されたらその時点の新着ボタンも押す
+function createAutomationState(ipcRendererLike, onAllowed = () => {}) {
+  const state = { allowed: false };
+  ipcRendererLike.on?.('socialdeck-x-automation', (_, payload) => {
+    const allowed = payload?.allowed === true;
+    const changed = allowed && !state.allowed;
+    state.allowed = allowed;
+    if (changed) onAllowed();
+  });
+  return state;
+}
+
+function runDomMaintenance(documentLike, windowLike, automation = { allowed: false }) {
   injectCompactStyle(documentLike);
   updateComposerVisibility(documentLike);
   hidePromotedCells(documentLike);
-  clickNewPostsBanner(documentLike, windowLike);
+  if (automation.allowed) clickNewPostsBanner(documentLike, windowLike);
 }
 
-function installMutationMaintenance(documentLike, windowLike) {
+function installMutationMaintenance(documentLike, windowLike, automation) {
   if (windowLike.__socialdeckCompactObserver) return;
   const MutationObserverLike = windowLike.MutationObserver;
   const target = documentLike.documentElement || documentLike.body;
@@ -370,18 +384,18 @@ function installMutationMaintenance(documentLike, windowLike) {
     if (timer !== null) windowLike.clearTimeout(timer);
     timer = windowLike.setTimeout(() => {
       timer = null;
-      runDomMaintenance(documentLike, windowLike);
+      runDomMaintenance(documentLike, windowLike, automation);
     }, 100);
   });
   observer.observe(target, { childList: true, subtree: true });
   windowLike.__socialdeckCompactObserver = observer;
 }
 
-function installXBehavior(documentLike, windowLike, ipcRendererLike) {
-  runDomMaintenance(documentLike, windowLike);
+function installXBehavior(documentLike, windowLike, ipcRendererLike, automation) {
+  runDomMaintenance(documentLike, windowLike, automation);
   keepVisibleToX(documentLike, windowLike);
   installImageClickInterception(documentLike, windowLike, ipcRendererLike);
-  installMutationMaintenance(documentLike, windowLike);
+  installMutationMaintenance(documentLike, windowLike, automation);
   installPageDiagnostics(documentLike, windowLike, ipcRendererLike);
 }
 
@@ -427,9 +441,14 @@ function bootstrap(options = {}) {
   if (typeof documentLike.querySelector !== 'function') return false;
   if (typeof documentLike.querySelectorAll !== 'function') return false;
 
+  let installed = false;
+  const automation = createAutomationState(ipcRendererLike, () => {
+    if (installed && isXHost(locationLike)) clickNewPostsBanner(documentLike, windowLike);
+  });
   const install = () => {
+    installed = true;
     if (isXHost(locationLike)) {
-      installXBehavior(documentLike, windowLike, ipcRendererLike);
+      installXBehavior(documentLike, windowLike, ipcRendererLike, automation);
     }
   };
 

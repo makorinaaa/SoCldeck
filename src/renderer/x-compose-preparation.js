@@ -70,7 +70,12 @@
     Array.from(documentLike.querySelectorAll(selector)).forEach(button => button.click());
   }
 
-  function createPreparationScript({ intervalMs = 200, maxChecks = 10 } = {}) {
+  // submissionToken を渡すと、空にした投稿欄に目印を付ける。この後の段階（x-composer-submit.mjs）は
+  // 目印の付いた投稿欄だけを使うので、動画のトリムなどを待つ間に開かれた別の投稿欄には送らない
+  function createPreparationScript({ intervalMs = 200, maxChecks = 10, submissionToken = null } = {}) {
+    if (submissionToken !== null && !/^[A-Za-z0-9-]{16,64}$/.test(submissionToken)) {
+      throw new Error('投稿の識別子が正しくありません');
+    }
     return `(async function() {
       const result = await (${prepareXComposer.toString()})({
         observe: function() { return (${observeXComposer.toString()})(document, ${global.SocialDeckXComposerDom.inspectXComposer.toString()}); },
@@ -81,8 +86,17 @@
         maxChecks: ${JSON.stringify(maxChecks)}
       });
       if (result.status === 'ready') {
-        document.querySelector('[data-testid="tweetTextarea_0"]')
-          ?.removeAttribute('data-sd-compose-submit');
+        const submissionToken = ${JSON.stringify(submissionToken)};
+        const composer = document.querySelector('[data-testid="tweetTextarea_0"]');
+        composer?.removeAttribute('data-sd-compose-submit');
+        if (submissionToken) {
+          if (!composer) return { status: 'blocked', reason: 'composer-missing' };
+          // 前の投稿が残した目印はすべて外す
+          for (const marker of ['data-sd-compose-token', 'data-sd-file-input-token']) {
+            document.querySelectorAll('[' + marker + ']').forEach(element => element.removeAttribute(marker));
+          }
+          composer.setAttribute('data-sd-compose-token', submissionToken);
+        }
       }
       return result;
     })()`;

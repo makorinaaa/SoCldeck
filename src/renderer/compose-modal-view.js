@@ -21,40 +21,53 @@
     sourceUrl,
     durationSeconds,
     count = 8,
+    isCancelled = () => false,
   } = {}) {
     if (!sourceUrl || typeof documentRef?.createElement !== 'function') return [];
     const probe = documentRef.createElement('video');
     const canvas = documentRef.createElement('canvas');
     const context = canvas?.getContext?.('2d');
     if (!probe?.addEventListener || !context) return [];
-    canvas.width = 112;
-    canvas.height = 63;
-    probe.muted = true;
-    // 大きな録画で全体をバッファしないよう、必要な範囲だけ取りに行かせる
-    probe.preload = 'metadata';
-    const loaded = waitForMediaEvent(probe, 'loadedmetadata');
-    probe.src = sourceUrl;
-    probe.load?.();
-    if (!(await loaded)) return [];
-
-    const duration = Number(durationSeconds) || Number(probe.duration) || 0;
-    if (!duration) return [];
     const images = [];
-    for (let index = 0; index < count; index += 1) {
-      const target = Math.min(Math.max(0, duration - 0.01), ((index + 0.5) / count) * duration);
-      const seeked = waitForMediaEvent(probe, 'seeked');
-      probe.currentTime = target;
-      if (!(await seeked)) break;
-      try {
+    try {
+      canvas.width = 112;
+      canvas.height = 63;
+      probe.muted = true;
+      // 大きな録画で全体をバッファしないよう、必要な範囲だけ取りに行かせる
+      probe.preload = 'metadata';
+      const loaded = waitForMediaEvent(probe, 'loadedmetadata');
+      probe.src = sourceUrl;
+      probe.load?.();
+      if (!(await loaded) || isCancelled()) return [];
+
+      const duration = Number(durationSeconds) || Number(probe.duration) || 0;
+      // 長さが分からない動画（Infinity）はシーク先を決められない
+      if (!Number.isFinite(duration) || duration <= 0) return [];
+      for (let index = 0; index < count; index += 1) {
+        const target = Math.min(Math.max(0, duration - 0.01), ((index + 0.5) / count) * duration);
+        const seeked = waitForMediaEvent(probe, 'seeked');
+        probe.currentTime = target;
+        const succeeded = await seeked;
+        if (isCancelled()) return [];
+        if (!succeeded) break;
         context.drawImage(probe, 0, 0, canvas.width, canvas.height);
         images.push(canvas.toDataURL('image/jpeg', 0.62));
-      } catch (_) {
-        break;
       }
+    } catch {
+      // 壊れた動画など。作れた分だけを返し、投稿画面は止めない
+    } finally {
+      releaseProbe(probe);
     }
-    probe.removeAttribute?.('src');
-    probe.load?.();
     return images;
+  }
+
+  // 読み込みを止め、デコーダーとバッファを手放させる
+  function releaseProbe(probe) {
+    try {
+      probe.pause?.();
+      probe.removeAttribute?.('src');
+      probe.load?.();
+    } catch {}
   }
 
   function createComposeModalDomView({
@@ -102,6 +115,7 @@
     const renderedReply = { x: null, b: null };
     let draggingImage = null;
     const thumbnailGeneration = { x: 0, b: 0 };
+    const thumbnailsLoading = { x: false, b: false };
 
     function formatTrimTime(value) {
       const seconds = Math.max(0, Number(value) || 0);
@@ -234,6 +248,14 @@
       }
     }
 
+    // 作成中なら中断し、同じ動画を次に描くときに作り直す。作り終えたものはそのまま残す
+    function cancelThumbnails(networkId) {
+      if (!thumbnailsLoading[networkId]) return;
+      thumbnailsLoading[networkId] = false;
+      thumbnailGeneration[networkId] += 1;
+      renderedThumbnailFile[networkId] = null;
+    }
+
     function renderThumbnails(networkId, video, sourceUrl) {
       const prefix = networkId === 'x' ? 'x' : 'b';
       const container = elements[`${prefix}-trim-thumbnails`];
@@ -244,18 +266,22 @@
       renderedThumbnailFile[networkId] = video?.file || null;
       container.dataset.composeFileName = fileName;
       container.innerHTML = '';
+      thumbnailsLoading[networkId] = Boolean(video && sourceUrl);
       if (!video || !sourceUrl) return;
       Promise.resolve(generateThumbnails({
         documentRef,
         sourceUrl,
         durationSeconds: video.durationSeconds,
+        isCancelled: () => generation !== thumbnailGeneration[networkId],
       })).then(images => {
         if (generation !== thumbnailGeneration[networkId]
           || container.dataset.composeFileName !== fileName) return;
         container.innerHTML = Array.from(images || [])
           .map(imageUrl => `<img src="${escape(imageUrl)}" alt="">`)
           .join('');
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => {
+        if (generation === thumbnailGeneration[networkId]) thumbnailsLoading[networkId] = false;
+      });
     }
 
     function renderVideoControls(networkId, video, { crossPosting = false } = {}) {
@@ -342,6 +368,7 @@
       if (!open) {
         elements[`${networkId}-video-preview`]?.pause?.();
         trimPreviewActive[networkId] = false;
+        cancelThumbnails(networkId);
       }
     }
 
@@ -803,6 +830,7 @@
           video?.removeEventListener('loadedmetadata', metadataHandler);
           video?.removeEventListener('timeupdate', timeUpdateHandler);
         });
+        ['x', 'b'].forEach(cancelThumbnails);
         for (const url of fileUrls.values()) urlApi.revokeObjectURL(url);
         fileUrls.clear();
         handlers = {};
@@ -812,5 +840,5 @@
     };
   }
 
-  global.SocialDeckComposeModalView = { createComposeModalDomView };
+  global.SocialDeckComposeModalView = { createComposeModalDomView, createVideoThumbnails };
 })(window);

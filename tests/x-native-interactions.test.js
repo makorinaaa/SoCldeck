@@ -646,7 +646,7 @@ test('memory cleanup reloads a long-running reader and releases idle status page
   runtime.mount({ id: 'a', partition: 'persist:x-0', host: createTarget({ innerHTML: '', scrollTop: 0, querySelectorAll: () => [] }) });
   await Promise.all((listeners['dom-ready'] || []).map(fn => fn()));
   captured({ webContentsId: 41, ...normalizeTimelineResponse(fixture), firstPage: true });
-  assert.deepEqual(plain(runtime.getMemoryStats()), { readers: 1, posts: 3, statusReaders: 1 });
+  assert.deepEqual(plain(runtime.getMemoryStats()), { readers: 1, sleepingReaders: 0, posts: 3, statusReaders: 1 });
 
   assert.deepEqual(plain(runtime.trim()), { readersReloaded: 0, statusReadersDisposed: 1 }, 'a fresh reader is left alone');
   clock += 31 * 60 * 1000;
@@ -711,4 +711,65 @@ test('likes are pressed on the hidden home page first and fall back to the statu
   }
   assert.deepEqual(plain(toggles), [['like', false]], 'no second press after the home page may have pressed it');
   assert.deepEqual(plain(outcomes.map(outcome => outcome.status)), ['succeeded', 'succeeded', 'failed', 'failed']);
+});
+
+test('a paused account presses nothing on the hidden home page or the status page', async () => {
+  const window = load();
+  const scripts = [];
+  const toggles = [];
+  let captured = null;
+  let paused = null;
+  const listeners = {};
+  const webview = {
+    setAttribute() {},
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    getWebContentsId: () => 41,
+    loadURL: () => Promise.resolve(),
+    executeJavaScript: script => { scripts.push(script); return Promise.resolve('done'); },
+    remove() {},
+  };
+  const outcomes = [];
+  const view = window.SocialDeckXPostView.createXPostView({});
+  const runtime = window.SocialDeckXNativeTimelineRuntime.createXNativeTimelineRuntime({
+    documentRef: { hidden: false, createElement: () => webview, body: { appendChild() {} } },
+    getReaderHost: () => ({ appendChild() {} }),
+    tap: { attach: async () => true, onCaptured: fn => { captured = fn; } },
+    statusRuntime: { partitionOf: () => null, toggle: async (...args) => { toggles.push(args); return 'done'; }, dispose() {} },
+    renderPost: view.renderPost,
+    createToggleScript: ({ statusId, action, active }) => `TOGGLE:${statusId}:${action}:${active}`,
+    createRefreshScript: () => 'REFRESH',
+    pauseErrorOf: partition => (partition === 'persist:x-0' ? paused : null),
+    intents: { onOutcome: outcome => outcomes.push(outcome) },
+    setTimeoutFn: () => 0,
+    clearTimeoutFn: () => {},
+  });
+  const host = createTarget({ innerHTML: '', scrollTop: 0, querySelectorAll: () => [] });
+  runtime.mount({ id: 'a', partition: 'persist:x-0', host });
+  await Promise.all((listeners['dom-ready'] || []).map(fn => fn()));
+  const timeline = normalizeTimelineResponse(fixture);
+  captured({ webContentsId: 41, ...timeline, firstPage: true });
+  const target = timeline.posts[2].id;
+  const press = action => host.dispatch('click', event(postElement(target, [{ matches: ['[data-x-action]'], dataset: { xAction: action } }])));
+
+  // A rate limit (429) pauses the account
+  paused = new Error('回数制限で止めています');
+  scripts.length = 0;
+  await press('like');
+  await flush();
+  assert.deepEqual(scripts, [], 'nothing runs on the hidden home page');
+  assert.deepEqual(toggles, [], 'nor on the status page');
+  assert.deepEqual(plain(outcomes.map(outcome => [outcome.kind, outcome.status, outcome.error?.message])),
+    [['like', 'failed', '回数制限で止めています']]);
+  assert.equal(runtime.getPendingReaction('like', target, 'persist:x-0'), null);
+
+  assert.equal((await runtime.refresh('a', { force: true })).detail, 'paused');
+  assert.equal(await runtime.loadMore('a'), false);
+  assert.deepEqual(scripts, [], 'no refresh or scrolling either');
+
+  // After the pause ends the like goes through again
+  paused = null;
+  await press('like');
+  await flush();
+  assert.ok(scripts.includes(`TOGGLE:${target}:like:true`));
+  assert.equal(outcomes.at(-1).status, 'succeeded');
 });

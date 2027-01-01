@@ -262,7 +262,8 @@
         renderMemoryMetrics(result.after);
         if (showToast) {
           const removed = result.runtimeCleanup?.blueskyItemsRemoved || 0;
-          const readers = result.runtimeCleanup?.xNotificationReadersDisposed || 0;
+          const readers = (result.runtimeCleanup?.xNotificationReadersDisposed || 0)
+            + (result.runtimeCleanup?.xNativeReadersSlept || 0);
           toast(`メモリを整理しました（投稿${removed}件・Reader ${readers}個を解放）`);
         }
         return result;

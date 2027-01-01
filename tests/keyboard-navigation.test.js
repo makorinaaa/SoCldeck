@@ -82,6 +82,26 @@ test('j/k move through the column and start from the first post', async () => {
   assert.ok(h.byId('a2').scrolled > 0);
 });
 
+test('j/k pass through a slot, whose post takes the focus', async () => {
+  const h = await harness();
+  // 画面から離れた投稿の空き。フォーカスすると投稿に置き換わる（x-native-column-view.js）
+  const feed = h.byId('a2').parent;
+  const slot = node('div', { attrs: { 'slot-id': 'a2' } });
+  slot.parent = feed;
+  const drawn = h.byId('a2');
+  feed.children[1] = slot;
+  slot.focus = () => {
+    slot.isConnected = false;
+    feed.children[1] = drawn;
+    drawn.focus();
+  };
+  h.press('j'); h.press('j');
+  assert.equal(h.focused(), 'a2');
+  assert.equal(slot.scrolled, 0);
+  assert.equal(drawn.scrolled, 1, 'the drawn post is scrolled into view, not the removed slot');
+  h.press('j'); assert.equal(h.focused(), 'a3');
+});
+
 test('l/t/r click the focused post action and skip disabled buttons', async () => {
   const h = await harness();
   assert.equal(h.press('l'), false, 'ignored without a selected post');

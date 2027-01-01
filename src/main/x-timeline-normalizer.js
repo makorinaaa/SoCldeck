@@ -5,6 +5,8 @@
 // as seen and leaves it out of later timeline responses.
 // TweetDetail is fetched when a status page opens; it feeds the post detail view.
 // ListLatestTweetsTimeline is a list page's timeline; native list Columns read it.
+const { canonicalOperation, graphqlOperation } = require('./x-graphql-operation');
+const { asArray, collectItems, entryIdOf, instructionType, readSafely, safeText, sortIndexOf } = require('./x-timeline-entry');
 const { createNotificationNormalizer, isNotificationOperation, notificationOperation } = require('./x-notification-normalizer');
 
 const TIMELINE_OPERATIONS = new Set(['HomeTimeline', 'HomeLatestTimeline', 'ListLatestTweetsTimeline', 'CreateTweet', 'TweetDetail']);
@@ -13,16 +15,10 @@ const MAX_SEGMENTS = 400;
 function timelineOperation(url) {
   const notifications = notificationOperation(url);
   if (notifications) return notifications;
-  try {
-    const parsed = new URL(url);
-    if (!['x.com', 'twitter.com', 'api.x.com'].includes(parsed.hostname)) return null;
-    const name = parsed.pathname.match(/\/graphql\/[^/]+\/([A-Za-z]+)$/)?.[1];
-    // X can serve the home tabs (and the Following sort orders) through other Home*Timeline
-    // operations; the renderer decides which tab a response belongs to from the page itself.
-    return TIMELINE_OPERATIONS.has(name) || /^Home[A-Za-z]*Timeline$/.test(name || '') ? name : null;
-  } catch {
-    return null;
-  }
+  const name = graphqlOperation(url);
+  // X can serve the home tabs (and the Following sort orders) through other Home*Timeline
+  // operations; the renderer decides which tab a response belongs to from the page itself.
+  return TIMELINE_OPERATIONS.has(name) || /^Home[A-Za-z]*Timeline$/.test(name || '') ? name : null;
 }
 
 function safeHttpsUrl(value) {
@@ -33,6 +29,15 @@ function safeHttpsUrl(value) {
     return '';
   }
 }
+
+// 一覧のうち、形の正しい項目だけを使う（X の応答には null などが混ざることがある）
+const objectsIn = list => asArray(list).filter(item => item && typeof item === 'object');
+const textOr = (value, fallback = '') => (typeof value === 'string' && value ? value : fallback);
+// 空白だけの名前も、ないものとして扱う
+const nameOr = (value, fallback = '') => (typeof value === 'string' && value.trim() ? value : fallback);
+// 単独のサロゲートを含む文字列は encodeURIComponent が例外を投げるので、URL には使えない
+const isWellFormedString = value => typeof value === 'string' && value.isWellFormed();
+const numberOf = value => Number(safeText(value)) || 0;
 
 function unescapeHtml(text) {
   return String(text || '')
@@ -45,57 +50,134 @@ function unwrapTweet(result) {
   if (!result) return null;
   if (result.__typename === 'TweetWithVisibilityResults') return result.tweet || null;
   if (result.__typename && result.__typename !== 'Tweet') return null;
-  return result.legacy ? result : null;
+  // 新しい形式では本文が legacy ではなく details に入る
+  return result.legacy || result.details?.full_text != null ? result : null;
 }
 
+// 画面は名前などを文字列として扱うので、文字列でない値はここで除く
 function normalizeUser(userResult) {
   const user = userResult?.result || userResult;
   if (!user) return null;
   const legacy = user.legacy || {};
   const core = user.core || {};
-  const handle = core.screen_name || legacy.screen_name || '';
+  const handle = [core.screen_name, legacy.screen_name].find(value => nameOr(value) && isWellFormedString(value));
   if (!handle) return null;
-  const avatar = safeHttpsUrl(user.avatar?.image_url || legacy.profile_image_url_https || '')
+  const avatar = safeHttpsUrl(textOr(user.avatar?.image_url, textOr(legacy.profile_image_url_https)))
     .replace(/_normal(\.\w+)$/, '_bigger$1');
   return {
-    id: String(user.rest_id || ''),
+    id: safeText(user.rest_id),
     handle,
-    name: core.name || legacy.name || handle,
+    name: nameOr(core.name, nameOr(legacy.name, handle)),
     avatar,
-    verified: Boolean(user.is_blue_verified || legacy.verified),
+    verified: Boolean(user.is_blue_verified || user.verification?.is_blue_verified || legacy.verified),
     // Newer responses carry this under privacy; older ones under legacy.
     protected: Boolean(user.privacy?.protected ?? legacy.protected),
   };
 }
 
+// 新しい形式でメディアがどこに、どの名前で入るかはまだ実データで確認できていない。
+// X のほかの応答で使われている名前（media_info など）も読み、プレビューが欠けないようにする。
+function mediaInfo(media) {
+  return media.media_info || media.media_results?.result?.media_info || {};
+}
+
+function mediaThumb(media) {
+  const info = mediaInfo(media);
+  return [
+    media.media_url_https,
+    media.mediaUrlHttps,
+    info.original_img_url,
+    info.preview_image?.original_img_url,
+  ].map(safeHttpsUrl).find(Boolean) || '';
+}
+
+function videoVariants(media) {
+  const variants = media.video_info?.variants || media.videoInfo?.variants || mediaInfo(media).variants;
+  return Array.isArray(variants) ? variants : [];
+}
+
+function mediaType(media) {
+  const type = textOr(media.type, textOr(mediaInfo(media).__typename));
+  if (/gif/i.test(type)) return 'gif';
+  if (/video/i.test(type)) return 'video';
+  // 種類が書かれていなくても、動画のファイルがあれば動画として扱う
+  return !type && videoVariants(media).length ? 'video' : 'photo';
+}
+
 function pickVideoUrl(media) {
-  const variants = (media.video_info?.variants || [])
-    .filter(variant => variant.content_type === 'video/mp4' && safeHttpsUrl(variant.url));
-  variants.sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+  const bitrate = variant => numberOf(variant.bitrate ?? variant.bit_rate);
+  const variants = videoVariants(media)
+    .filter(variant => (variant?.content_type || variant?.contentType) === 'video/mp4' && safeHttpsUrl(variant.url));
+  variants.sort((a, b) => bitrate(b) - bitrate(a));
   // Prefer a mid bitrate: the highest one is often far larger than a column needs.
-  const chosen = variants.find(variant => (Number(variant.bitrate) || 0) <= 2_200_000) || variants[0];
+  const chosen = variants.find(variant => bitrate(variant) <= 2_200_000) || variants[0];
   return chosen ? safeHttpsUrl(chosen.url) : '';
 }
 
-function normalizeMedia(legacy) {
-  const list = legacy.extended_entities?.media || legacy.entities?.media || [];
-  return list.slice(0, 4).map(media => {
-    const thumb = safeHttpsUrl(media.media_url_https || '');
-    if (!thumb) return null;
-    const type = media.type === 'video' ? 'video' : media.type === 'animated_gif' ? 'gif' : 'photo';
+// メディアの一覧が入りうる場所。entities.media は動画も photo と書くことがあるので後に見る
+function mediaLists(tweet) {
+  const legacy = tweet.legacy || {};
+  const details = tweet.details || {};
+  return [
+    legacy.extended_entities?.media,
+    tweet.extended_entities?.media,
+    tweet.media_entities,
+    details.extended_entities?.media,
+    details.media_entities,
+    legacy.entities?.media,
+    tweet.entities?.media,
+    details.entities?.media,
+  ].map(objectsIn);
+}
+
+function sizedImageUrl(source, name) {
+  const url = new URL(source);
+  url.searchParams.set('name', name);
+  return url.toString();
+}
+
+// 表示するメディア。場所によっては本文中のリンクだけで画像の URL がないので、表示できるものがある一覧を使う
+function displayedMedia(lists) {
+  return (lists.find(items => items.some(mediaThumb)) || []).slice(0, 4).filter(mediaThumb);
+}
+
+// 画面に出せるメディアか。再生できるファイルのない動画は、画面が何も描かない
+const isShowable = media => mediaType(media) === 'photo' || Boolean(pickVideoUrl(media));
+
+// 本文から取り除くリンク（drop）と、本文に残して開けるようにするリンク（keep）。
+// 1つのリンクを複数のメディアが共有することがあり、表示できないものが1つでもあれば残す
+function splitMediaLinks(displayed, lists) {
+  const unshown = new Set(mediaLinks(displayed.filter(media => !isShowable(media)), lists));
+  const drop = mediaLinks(displayed.filter(isShowable), lists).filter(url => !unshown.has(url));
+  const keep = lists.flat().filter(media => textOr(media.url) && !drop.includes(media.url));
+  return { drop, keep };
+}
+
+// メディアのリンク。リンクだけが別の一覧にあることもあるので、同じメディア（ID が同じもの）のリンクも集める
+function mediaLinks(displayed, lists) {
+  const idOf = media => media.id_str || media.media_key || null;
+  const ids = new Set(displayed.map(idOf).filter(Boolean));
+  const same = lists.flat().filter(media => ids.has(idOf(media)));
+  return [...new Set([...displayed, ...same].map(media => textOr(media.url)).filter(Boolean))];
+}
+
+function normalizeMedia(displayed) {
+  return displayed.map(media => {
+    const thumb = mediaThumb(media);
+    const type = mediaType(media);
     return {
       type,
-      thumb: type === 'photo' ? `${thumb}?name=small` : thumb,
-      url: type === 'photo' ? `${thumb}?name=large` : thumb,
+      thumb: type === 'photo' ? sizedImageUrl(thumb, 'small') : thumb,
+      url: type === 'photo' ? sizedImageUrl(thumb, 'large') : thumb,
       videoUrl: type === 'photo' ? '' : pickVideoUrl(media),
-      alt: String(media.ext_alt_text || ''),
+      alt: [media.ext_alt_text, media.extAltText, media.alt_text, mediaInfo(media).alt_text].map(safeText).find(Boolean) || '',
     };
-  }).filter(Boolean);
+  });
 }
 
 // Splits the text into display segments. Entities are located by their literal text
 // rather than by index, which keeps working when HTML escaping shifts offsets.
-function buildSegments(rawText, entities = {}, { mediaUrls = [] } = {}) {
+function buildSegments(rawText, entities, { mediaUrls = [], keptMedia = [] } = {}) {
   const text = String(rawText || '');
   const lowered = text.toLowerCase();
   const found = [];
@@ -113,18 +195,24 @@ function buildSegments(rawText, entities = {}, { mediaUrls = [] } = {}) {
       from = end;
     }
   };
-  (entities.urls || []).forEach(url => {
-    const href = safeHttpsUrl(url.expanded_url || url.url);
-    add(url.url, href
-      ? { type: 'link', url: href, text: url.display_url || url.expanded_url || url.url }
-      : { type: 'text', text: url.url });
-  });
+  // 新しい形式では、メディアのリンクが通常のリンクの一覧にも入ることがあるので、先に取り除く
   mediaUrls.forEach(url => add(url, { type: 'drop' }));
-  (entities.user_mentions || []).forEach(mention => {
-    if (mention.screen_name) add(`@${mention.screen_name}`, { type: 'mention', handle: mention.screen_name });
+  [...objectsIn(entities?.urls), ...keptMedia].forEach(entity => {
+    const url = textOr(entity.url);
+    const expanded = textOr(entity.expanded_url, url);
+    const href = safeHttpsUrl(expanded);
+    add(url, href
+      ? { type: 'link', url: href, text: textOr(entity.display_url, expanded) }
+      : { type: 'text', text: url });
   });
-  (entities.hashtags || []).forEach(tag => {
-    if (tag.text) add(`#${tag.text}`, { type: 'hashtag', tag: tag.text });
+  // URL にできない名前やタグはリンクにせず、本文の文字のまま残す
+  objectsIn(entities?.user_mentions).forEach(mention => {
+    const handle = textOr(mention.screen_name);
+    if (handle && isWellFormedString(handle)) add(`@${handle}`, { type: 'mention', handle });
+  });
+  objectsIn(entities?.hashtags).forEach(hashtag => {
+    const tag = textOr(hashtag.text);
+    if (tag && isWellFormedString(tag)) add(`#${tag}`, { type: 'hashtag', tag });
   });
   found.sort((a, b) => a.start - b.start);
 
@@ -156,38 +244,69 @@ function buildSegments(rawText, entities = {}, { mediaUrls = [] } = {}) {
 }
 
 function toIsoDate(value) {
-  const time = Date.parse(value || '');
+  const time = Date.parse(safeText(value));
   return Number.isFinite(time) ? new Date(time).toISOString() : '';
+}
+
+// 新しい形式の created_at_ms（ミリ秒）。日付にできない値は使わない
+function createdAtOf(details, legacy) {
+  const ms = numberOf(details.created_at_ms);
+  return ms > 0 && ms <= 8.64e15 ? new Date(ms).toISOString() : toIsoDate(legacy.created_at);
+}
+
+// 本文中のリンク・メンション・ハッシュタグ。新しい形式では別々の一覧に分かれている。
+// 新しい側が空なら、これまでの形式の一覧を残す。
+function mergedEntities(tweet, legacy, details) {
+  const pick = (next, previous) => (objectsIn(next).length ? next : previous);
+  const entities = { ...legacy.entities };
+  entities.urls = pick(tweet.url_entities, entities.urls);
+  entities.user_mentions = pick(tweet.mention_entities, entities.user_mentions);
+  entities.hashtags = pick(details.hashtag_entities, entities.hashtags);
+  return entities;
 }
 
 function normalizeTweetBody(tweet) {
   const legacy = tweet.legacy || {};
+  const details = tweet.details || {};
   const author = normalizeUser(tweet.core?.user_results);
-  if (!author || !tweet.rest_id) return null;
-  const media = normalizeMedia(legacy);
-  const mediaUrls = (legacy.extended_entities?.media || legacy.entities?.media || []).map(item => item.url);
+  const id = safeText(tweet.rest_id);
+  if (!author || !id || !isWellFormedString(id)) return null;
+  const lists = mediaLists(tweet);
+  const displayed = displayedMedia(lists);
+  const media = normalizeMedia(displayed);
+  const { drop: mediaUrls, keep: keptMedia } = splitMediaLinks(displayed, lists);
+  const replyTo = nameOr(details.in_reply_to_screen_name, nameOr(legacy.in_reply_to_screen_name));
+  const replyToId = safeText(details.in_reply_to_user_id_str) || safeText(legacy.in_reply_to_user_id_str);
   const note = tweet.note_tweet?.note_tweet_results?.result;
   const segments = note?.text
-    ? buildSegments(note.text, note.entity_set || {}, { mediaUrls })
-    : buildSegments(legacy.full_text, legacy.entities || {}, { mediaUrls });
+    ? buildSegments(note.text, note.entity_set, { mediaUrls, keptMedia })
+    : buildSegments(details.full_text ?? legacy.full_text, mergedEntities(tweet, legacy, details), { mediaUrls, keptMedia });
   return {
-    id: String(tweet.rest_id),
-    url: `https://x.com/${encodeURIComponent(author.handle)}/status/${encodeURIComponent(tweet.rest_id)}`,
-    createdAt: toIsoDate(legacy.created_at),
+    id,
+    url: `https://x.com/${encodeURIComponent(author.handle)}/status/${encodeURIComponent(id)}`,
+    createdAt: createdAtOf(details, legacy),
     author,
     segments,
     media,
-    replyTo: legacy.in_reply_to_screen_name || null,
-    replyToId: legacy.in_reply_to_user_id_str ? String(legacy.in_reply_to_user_id_str) : null,
+    replyTo: replyTo || null,
+    replyToId: replyToId || null,
   };
 }
 
-function normalizeTweet(result) {
+// 1件の形が壊れていても例外にせず、その1件だけを null にする
+function normalizeTweet(result, operation) {
+  return readSafely(() => readTweet(result, operation), { kind: 'tweet', operation });
+}
+
+function readTweet(result, operation) {
   const tweet = unwrapTweet(result);
   if (!tweet) return null;
-  const retweeted = unwrapTweet(tweet.legacy?.retweeted_status_result?.result);
+  const retweeted = unwrapTweet(tweet.legacy?.retweeted_status_result?.result
+    || tweet.legacy?.retweeted_status_results?.result
+    || tweet.retweeted_status_result?.result
+    || tweet.retweeted_status_results?.result);
   if (retweeted) {
-    const inner = normalizeTweet(retweeted);
+    const inner = normalizeTweet(retweeted, operation);
     const by = normalizeUser(tweet.core?.user_results);
     if (!inner || !by) return null;
     return { ...inner, repostedBy: { handle: by.handle, name: by.name } };
@@ -195,42 +314,48 @@ function normalizeTweet(result) {
 
   const body = normalizeTweetBody(tweet);
   if (!body) return null;
-  const legacy = tweet.legacy;
-  const quotedTweet = unwrapTweet(tweet.quoted_status_result?.result);
-  const quoted = quotedTweet ? normalizeTweetBody(quotedTweet) : null;
+  // 新しい形式では、件数は counts、自分がいいね・リポスト済みかは perspective に分かれている
+  const stats = { ...tweet.legacy, ...tweet.counts, ...tweet.perspective };
+  const quotedTweet = unwrapTweet(tweet.quoted_status_result?.result || tweet.quoted_status_results?.result);
+  const quoted = quotedTweet ? readSafely(() => normalizeTweetBody(quotedTweet), { kind: 'quote', operation }) : null;
   return {
     ...body,
     counts: {
-      reply: Number(legacy.reply_count) || 0,
-      repost: Number(legacy.retweet_count) || 0,
-      like: Number(legacy.favorite_count) || 0,
-      quote: Number(legacy.quote_count) || 0,
-      view: Number(tweet.views?.count) || 0,
+      reply: numberOf(stats.reply_count),
+      repost: numberOf(stats.retweet_count),
+      like: numberOf(stats.favorite_count),
+      quote: numberOf(stats.quote_count),
+      view: numberOf(tweet.views?.count),
     },
     viewer: {
-      liked: Boolean(legacy.favorited),
-      reposted: Boolean(legacy.retweeted),
+      liked: Boolean(stats.favorited),
+      reposted: Boolean(stats.retweeted),
     },
     repostedBy: null,
     quoted,
   };
 }
 
-function collectItemContents(entry) {
-  const content = entry?.content || {};
-  if (content.entryType === 'TimelineTimelineItem' || content.__typename === 'TimelineTimelineItem') {
-    return [{ itemContent: content.itemContent, promoted: Boolean(content.itemContent?.promotedMetadata) }];
-  }
-  if (content.entryType === 'TimelineTimelineModule' || content.__typename === 'TimelineTimelineModule') {
-    return (content.items || []).map(item => ({
-      itemContent: item?.item?.itemContent,
-      promoted: Boolean(item?.item?.itemContent?.promotedMetadata),
-    }));
-  }
-  return [];
+// 広告を除いた投稿
+function tweetsIn(entry, operation) {
+  return collectItems(entry)
+    .filter(({ type, promoted }) => !promoted && type === 'TimelineTweet')
+    .map(({ itemContent }) => normalizeTweet(itemContent.tweet_results?.result, operation))
+    .filter(Boolean);
 }
 
-function normalizeTimelineResponse(json, operation = 'HomeTimeline') {
+// 1件のエントリから、カーソルか投稿を読む
+function readTimelineEntry(entry, operation) {
+  const cursorType = entry?.content?.cursorType || entry?.content?.cursor_type;
+  if (cursorType === 'Top' || cursorType === 'Bottom') {
+    return { cursor: [cursorType.toLowerCase(), safeText(entry.content.value)], posts: [] };
+  }
+  const sortIndex = sortIndexOf(entry);
+  return { cursor: null, posts: tweetsIn(entry, operation).map(post => ({ ...post, sortIndex })) };
+}
+
+function normalizeTimelineResponse(json, operationName = 'HomeTimeline') {
+  const operation = canonicalOperation(operationName);
   const instructions = json?.data?.home?.home_timeline_urt?.instructions
     || json?.data?.list?.tweets_timeline?.timeline?.instructions;
   if (!Array.isArray(instructions)) return null;
@@ -238,22 +363,18 @@ function normalizeTimelineResponse(json, operation = 'HomeTimeline') {
   const cursors = {};
   const seen = new Set();
   for (const instruction of instructions) {
-    const entries = instruction?.type === 'TimelineAddEntries'
-      ? instruction.entries || []
-      : instruction?.type === 'TimelineReplaceEntry' && instruction.entry ? [instruction.entry] : [];
+    const type = instructionType(instruction);
+    const entries = type === 'TimelineAddEntries'
+      ? asArray(instruction.entries)
+      : type === 'TimelineReplaceEntry' && instruction.entry ? [instruction.entry] : [];
     for (const entry of entries) {
-      const cursorType = entry?.content?.cursorType;
-      if (cursorType === 'Top' || cursorType === 'Bottom') {
-        cursors[cursorType.toLowerCase()] = String(entry.content.value || '');
-        continue;
-      }
-      if (/^promoted-/i.test(entry?.entryId || '')) continue;
-      for (const { itemContent, promoted } of collectItemContents(entry)) {
-        if (promoted || itemContent?.itemType !== 'TimelineTweet') continue;
-        const post = normalizeTweet(itemContent.tweet_results?.result);
-        if (!post || seen.has(post.id)) continue;
+      const read = readSafely(() => readTimelineEntry(entry, operation), { kind: 'entry', operation });
+      if (!read) continue;
+      if (read.cursor) cursors[read.cursor[0]] = read.cursor[1];
+      for (const post of read.posts) {
+        if (seen.has(post.id)) continue;
         seen.add(post.id);
-        posts.push({ ...post, sortIndex: String(entry.sortIndex || '') });
+        posts.push(post);
       }
     }
   }
@@ -266,7 +387,7 @@ function normalizeTimelineResponse(json, operation = 'HomeTimeline') {
 }
 
 function normalizeCreateTweetResponse(json) {
-  const post = normalizeTweet(json?.data?.create_tweet?.tweet_results?.result);
+  const post = normalizeTweet(json?.data?.create_tweet?.tweet_results?.result, 'CreateTweet');
   if (!post) return null;
   return { operation: 'CreateTweet', timeline: null, posts: [post], cursors: {} };
 }
@@ -274,7 +395,8 @@ function normalizeCreateTweetResponse(json) {
 function focalIdFromUrl(url) {
   try {
     const variables = JSON.parse(new URL(url).searchParams.get('variables') || '{}');
-    return /^\d+$/.test(String(variables.focalTweetId || '')) ? String(variables.focalTweetId) : '';
+    const focalId = safeText(variables.focalTweetId) || safeText(variables.focal_tweet_id);
+    return /^\d+$/.test(focalId) ? focalId : '';
   } catch {
     return '';
   }
@@ -288,19 +410,18 @@ function normalizeTweetDetailResponse(json, url = '') {
   const thread = [];
   const replies = [];
   for (const instruction of instructions) {
-    if (instruction?.type !== 'TimelineAddEntries') continue;
-    for (const entry of instruction.entries || []) {
-      if (/^promoted-/i.test(entry?.entryId || '')) continue;
-      const items = collectItemContents(entry)
-        .filter(({ itemContent, promoted }) => !promoted && itemContent?.itemType === 'TimelineTweet')
-        .map(({ itemContent }) => normalizeTweet(itemContent.tweet_results?.result))
-        .filter(Boolean);
-      if (!items.length) continue;
-      if (/^conversationthread-/.test(entry.entryId || '')) {
-        const [first, ...rest] = items;
+    if (instructionType(instruction) !== 'TimelineAddEntries') continue;
+    for (const entry of asArray(instruction.entries)) {
+      const read = readSafely(() => ({
+        items: tweetsIn(entry, 'TweetDetail'),
+        isReply: /^conversationthread-/.test(entryIdOf(entry)),
+      }), { kind: 'entry', operation: 'TweetDetail' });
+      if (!read?.items.length) continue;
+      if (read.isReply) {
+        const [first, ...rest] = read.items;
         replies.push({ post: first, replies: rest });
       } else {
-        thread.push(...items);
+        thread.push(...read.items);
       }
     }
   }
@@ -313,10 +434,11 @@ function normalizeTweetDetailResponse(json, url = '') {
 
 let normalizeNotificationsResponse = null;
 
-function normalizeCapturedResponse(json, operation, url = '') {
+function normalizeCapturedResponse(json, operationName, url = '') {
+  const operation = canonicalOperation(operationName);
   if (isNotificationOperation(operation)) {
     normalizeNotificationsResponse ||= createNotificationNormalizer({ normalizeTweet, normalizeUser, unwrapTweet });
-    return normalizeNotificationsResponse(json);
+    return normalizeNotificationsResponse(json, operation);
   }
   if (operation === 'CreateTweet') return normalizeCreateTweetResponse(json);
   if (operation === 'TweetDetail') return normalizeTweetDetailResponse(json, url);

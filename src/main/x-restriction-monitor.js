@@ -1,7 +1,9 @@
-// X がアカウントの制限や本人確認を求めたことを見つけ、そのアカウントの画面（renderer）に知らせる。
-// 知らせを受けた renderer は、そのアカウントの X の自動操作をすべて止める。
-// 制限中に自動更新やボタン操作を続けると、制限が重くなるおそれがあるため。
+// X がアカウントの制限や本人確認を求めたことを見つけ、onRestricted で知らせる。
+// 受け取った Main（x-automation-control.js）は停止状態を記録し、すべてのウィンドウと X のページに知らせて、
+// そのアカウントの X の自動操作を止める。制限中に自動更新やボタン操作を続けると、制限が重くなるおそれがあるため。
+// ロック・本人確認の画面を表示するホスト
 const X_HOSTS = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.x.com', 'mobile.twitter.com']);
+const { graphqlOperation } = require('./x-graphql-operation');
 const { timelineOperation } = require('./x-timeline-normalizer');
 
 // 同じ知らせを短い間に何度も送らない
@@ -11,16 +13,6 @@ const SOCIALDECK_OPERATIONS = new Set([
   'TweetDetail', 'TweetResultByRestId', 'TweetResultsByRestIds',
   'FavoriteTweet', 'UnfavoriteTweet', 'CreateRetweet', 'DeleteRetweet', 'CreateTweet', 'DeleteTweet',
 ]);
-
-function graphqlOperation(url) {
-  try {
-    const parsed = new URL(url);
-    if (!X_HOSTS.has(parsed.hostname) && !['api.x.com', 'api.twitter.com'].includes(parsed.hostname)) return null;
-    return parsed.pathname.match(/\/graphql\/[^/]+\/([A-Za-z]+)$/)?.[1] || null;
-  } catch {
-    return null;
-  }
-}
 
 // X のページは補助的な操作もたくさん送るので、その 429 では止めない
 function isSocialDeckOperation(url) {
@@ -38,19 +30,18 @@ function restrictionOfUrl(url) {
   }
 }
 
-function createXRestrictionMonitor({ partitionOf, fromId, now = Date.now }) {
+function createXRestrictionMonitor({ partitionOf, fromId, onRestricted, now = Date.now }) {
   const lastSent = new Map();
 
   function report(contents, reason, detail = {}) {
     if (!contents || contents.isDestroyed?.()) return;
     const partition = partitionOf(contents);
-    const host = contents.hostWebContents;
-    if (!partition || !host || host.isDestroyed()) return;
+    if (!partition) return;
     const key = `${partition}|${reason}`;
     const time = now();
     if (lastSent.has(key) && time - lastSent.get(key) < REPEAT_MS) return;
     lastSent.set(key, time);
-    host.send('x-account-restricted', { partition, reason, ...detail });
+    onRestricted({ partition, reason, ...detail });
   }
 
   function watch(contents) {
@@ -72,4 +63,4 @@ function createXRestrictionMonitor({ partitionOf, fromId, now = Date.now }) {
   return { observeResponse, watch };
 }
 
-module.exports = { createXRestrictionMonitor, graphqlOperation, isSocialDeckOperation, restrictionOfUrl };
+module.exports = { createXRestrictionMonitor, isSocialDeckOperation, restrictionOfUrl };

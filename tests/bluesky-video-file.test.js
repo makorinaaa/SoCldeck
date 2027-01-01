@@ -35,6 +35,24 @@ test('trims a selected MP4 and removes its temporary output after reading', asyn
   ]);
 });
 
+test('never reads an untrimmed video over 100MB into memory, and cleans up an oversized trim', async () => {
+  const removed = [];
+  const service = createBlueskyVideoFileService({
+    exists: () => true,
+    getSize: async () => 2_000_000_000,
+    readFile: () => assert.fail('must not read'),
+    removeFile: async filePath => removed.push(filePath),
+    makeTempPath: () => 'C:\\temp\\socialdeck_bsky_video_2.mp4',
+    runTrim: async () => {},
+    resolveFfmpeg: () => 'ffmpeg.exe',
+  });
+  const input = { filePath: 'C:\\media\\clip.mp4', name: 'clip.mp4', startSeconds: 0, endSeconds: 10, durationSeconds: 10 };
+  await assert.rejects(service.prepare(input), /100 MB/i);
+  assert.deepEqual(removed, [], 'the selected file itself is never deleted');
+  await assert.rejects(service.prepare({ ...input, startSeconds: 5 }), /100 MB/i);
+  assert.deepEqual(removed, ['C:\\temp\\socialdeck_bsky_video_2.mp4']);
+});
+
 test('rejects unsupported, oversized, and overlong Bluesky videos', async () => {
   const createService = bytes => createBlueskyVideoFileService({
     exists: () => true,

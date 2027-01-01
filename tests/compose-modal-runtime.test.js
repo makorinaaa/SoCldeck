@@ -1450,3 +1450,100 @@ test('lays the Compose modal out in two columns only when there is a reply or an
   view.render(snapshot(null));
   assert.equal(wide(), false);
 });
+
+// シークのたびに onSeek を呼ぶ動画の代役。released は、読み込みを止めて手放した回数
+function createProbeDocument({ loads = true, onSeek = () => {}, duration = 80 } = {}) {
+  const listeners = {};
+  const state = { seeks: 0, released: 0 };
+  const fire = type => queueMicrotask(() => listeners[type]?.());
+  const probe = {
+    duration,
+    addEventListener: (type, listener) => { listeners[type] = listener; },
+    removeEventListener: type => { delete listeners[type]; },
+    pause() { state.paused = true; },
+    removeAttribute(name) { if (name === 'src') this.src = ''; },
+    load() {
+      if (!this.src) { state.released += 1; return; }
+      fire(loads ? 'loadedmetadata' : 'error');
+    },
+    set currentTime(value) { state.seeks += 1; onSeek(state.seeks, value); fire('seeked'); },
+  };
+  const canvas = { getContext: () => ({ drawImage() {} }), toDataURL: () => `frame-${state.seeks}` };
+  return { state, documentRef: { createElement: name => (name === 'video' ? probe : canvas) } };
+}
+
+test('video thumbnails stop at cancellation and always release the video', async () => {
+  const { createVideoThumbnails } = loadView();
+  const create = (documentRef, options = {}) => createVideoThumbnails({ documentRef, sourceUrl: 'blob:clip', ...options });
+
+  const complete = createProbeDocument();
+  assert.equal((await create(complete.documentRef)).length, 8);
+  assert.deepEqual(complete.state, { seeks: 8, released: 1, paused: true });
+
+  const cancelled = createProbeDocument();
+  assert.equal((await create(cancelled.documentRef, { isCancelled: () => cancelled.state.seeks >= 2 })).length, 0);
+  assert.deepEqual(cancelled.state, { seeks: 2, released: 1, paused: true });
+
+  for (const options of [
+    { loads: false },
+    { duration: Infinity },
+    { duration: NaN },
+    { onSeek() { throw new Error('broken video'); } },
+  ]) {
+    const broken = createProbeDocument(options);
+    assert.equal((await create(broken.documentRef)).length, 0);
+    assert.equal(broken.state.released, 1);
+  }
+});
+
+test('DOM view cancels unfinished thumbnails on close, removal and replacement, and rebuilds them on reopen', async () => {
+  const thumbnails = createElement();
+  const ids = {
+    xPostMod: createElement(), compMod: createElement(),
+    'x-video-preview': { ...createElement(), pause() {}, load() {}, removeAttribute() {} },
+    'x-trim-thumbnails': thumbnails,
+  };
+  const jobs = [];
+  const view = loadView().createComposeModalDomView({
+    documentRef: { activeElement: null, getElementById: id => ids[id] || null },
+    urlApi: { createObjectURL: file => `blob:${file.name}`, revokeObjectURL() {} },
+    generateThumbnails: ({ isCancelled }) => new Promise(resolve => jobs.push({ isCancelled, resolve })),
+  });
+  const render = file => view.render({
+    networkId: 'x', xAccounts: [], blueskyAccount: null, selectedAccount: null,
+    selectedXAccountIndex: 0, text: '', crossPost: false, crossPostAvailable: false,
+    media: { images: [], video: file && {
+      file, durationSeconds: 20, trim: { startSeconds: 0, endSeconds: 20 }, trimDurationSeconds: 20,
+    } },
+    reply: null, busy: false, locked: false, actionLabel: 'ポスト', characterCount: 0,
+    characterLimit: 280, canSubmit: true, previewOpen: false, targets: ['X'],
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const first = { name: 'clip.mp4', type: 'video/mp4' };
+  const second = { name: 'clip.mp4', type: 'video/mp4' };
+
+  render(first);
+  render(second);
+  assert.deepEqual(jobs.map(job => job.isCancelled()), [true, false], 'another file replaces the first');
+  view.setOpen('x', false);
+  assert.equal(jobs[1].isCancelled(), true, 'closing stops the work');
+  view.setOpen('x', true);
+  render(second);
+  assert.equal(jobs.length, 3, 'reopening the draft starts again');
+  jobs[2].resolve(['frame']);
+  await settle();
+  assert.match(thumbnails.innerHTML, /frame/);
+
+  // 作り終えたものは、閉じて開き直しても作り直さない
+  view.setOpen('x', false);
+  view.setOpen('x', true);
+  render(second);
+  assert.equal(jobs.length, 3);
+
+  render(first);
+  render(null);
+  assert.equal(jobs[3].isCancelled(), true, 'removing the video stops the work');
+  jobs[3].resolve(['stale']);
+  await settle();
+  assert.equal(thumbnails.innerHTML, '');
+});

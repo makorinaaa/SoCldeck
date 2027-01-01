@@ -14,7 +14,7 @@ import {
   createXAutomationSetting,
   needsXAutomationDecision,
 } from './renderer/x-automation-consent.mjs';
-import { createXAccountPause } from './renderer/x-account-pause.mjs';
+import { createXAccountPause, LEGACY_STORAGE_KEY as LEGACY_X_PAUSE_KEY } from './renderer/x-account-pause.mjs';
 import {
   blueskyPostFacts,
   createColumnFilterStore,
@@ -137,9 +137,36 @@ function isXColumn(id) {
 // X が制限・本人確認を求めたアカウントの X の自動操作を止める。
 // 回数制限（429）は15分の一時停止で、表示はそのままにして SocialDeck の操作（自動更新・ボタン操作・
 // 投稿・通知の取得）だけを止め、自動で再開する。ロック・本人確認・投稿の上限は、利用者が X で確認して
-// 「再開」を押すまで停止し、画面外の X ページも閉じる
-const xAccountPause = createXAccountPause({ storage: localStorage });
+// 「再開」を押すまで停止し、画面外の X ページも閉じる。
+// 停止状態は Main が持ち、メイン画面とウィジェットのどちらで止めても・再開しても、両方に知らせる
+const xAccountPause = createXAccountPause({ entries: loadXAccountPause() });
 const xResumeTimers = new Map();
+
+function loadXAccountPause() {
+  const api = window.electronAPI;
+  if (!api?.loadXAccountPause) return {};
+  let legacy = null;
+  try { legacy = localStorage.getItem(LEGACY_X_PAUSE_KEY); } catch { /* 読めなければ引き継がない */ }
+  const entries = api.loadXAccountPause(legacy);
+  // Main が引き継いだので、画面には残さない
+  if (legacy !== null) try { localStorage.removeItem(LEGACY_X_PAUSE_KEY); } catch { /* 次の起動で引き継ぎ直す */ }
+  return entries;
+}
+
+// X のページをスクリプトで操作してよいか。だめならその理由
+function xAutomationBlockedError(partition) {
+  if (!X_AUTOMATION_ENABLED) {
+    return new Error('X の自動化機能を使わない設定のため、X のページは操作しません（設定 → X の自動化機能）');
+  }
+  return xAccountPause.isPaused(partition) ? xPausedError(partition) : null;
+}
+
+// 投稿を続けてよいか。動画のアップロードを待つ間に変わることがあるので、同意は保存された今の値でも確かめる
+function assertCanPostToX(delivery) {
+  const blocked = xAutomationBlockedError(xAccounts.partitionForAccountId(delivery.accountId));
+  if (blocked) throw blocked;
+  if (!xAutomationSetting.isEnabled()) throw new Error('X の自動化機能への同意が取り消されたため、投稿を中止しました');
+}
 
 function isXColumnPaused(id) {
   return isXColumn(id) && xAccountPause.isPaused(columnShellRuntime.getRoot(id)?.dataset.partition);
@@ -171,8 +198,28 @@ function xColumnIdsOf(partition) {
     .map(column => column.id.replace(/^col-/, ''));
 }
 
-function stopXAccount(partition, reason, { operation = null } = {}) {
-  if (!xAccountPause.pause(partition, reason, { operation })) return;
+// Main に止めるよう頼む。止めたら Main がすべてのウィンドウに知らせ、applyXPauseChange で反映する
+function stopXAccount(partition, reason) {
+  window.electronAPI?.pauseXAccount?.(partition, reason)?.catch?.(() => {});
+}
+
+// Main から受け取った停止状態を写しに入れ、止めた・再開したアカウントの X の操作に反映する
+function applyXPauseChange({ entries, change }) {
+  const partition = change?.partition;
+  const before = partition ? xAccountPause.entryOf(partition) : null;
+  xAccountPause.replace(entries);
+  if (!partition) return;
+  if (change.kind === 'resumed') {
+    // 停止中は画面外の X ページを閉じているので読み込み直す。一時停止なら予約をし直すだけ
+    if (before?.until === null) location.reload();
+    else if (before) resumeXAccount(partition);
+    return;
+  }
+  const after = xAccountPause.entryOf(partition);
+  if (after && (before?.at !== after.at || before?.reason !== after.reason)) applyXAccountPause(partition);
+}
+
+function applyXAccountPause(partition) {
   xColumnIdsOf(partition).forEach(id => {
     refreshScheduler.remove(id);
     columnShellRuntime.setRefreshState(id, { status: 'paused' });
@@ -189,9 +236,8 @@ function stopXAccount(partition, reason, { operation = null } = {}) {
     if (host) host.innerHTML = xPausedHtml(partition);
   });
   xStatusRuntime?.dispose(partition);
-  document.querySelectorAll('webview[id^="x-notif-reader-"]').forEach(webview => {
-    if (webview.partition === partition) webview.remove();
-  });
+  // 止めたアカウントのページは、読み取り中でも閉じる
+  xWebViewRuntime.releaseNotificationReader(partition, { force: true });
   xNotificationLoader.forget(partition);
   xNotificationCapture?.forget(partition);
   toast(`${xAccountName(partition)}: ${xAccountPause.describe(partition)}。X の操作を止めました。X で確認してから再開してください`);
@@ -263,11 +309,14 @@ const animeScheduleRuntime = SocialDeckAnimeScheduleRuntime.createAnimeScheduleR
 });
 const xComposeExecutor = SocialDeckXComposeDelivery.createXComposeDelivery({
   createSubmissionScript,
-  createPreparationScript: () => xComposePreparation.createPreparationScript(),
+  createPreparationScript: options => xComposePreparation.createPreparationScript(options),
   createConfirmationScript: options => xPostConfirmation.createConfirmationScript(options),
   readFileAsDataUrl,
+  assertCanPost: assertCanPostToX,
+  registerVideoFile: window.electronAPI?.registerVideoFile,
   trimVideo: window.electronAPI?.trimVideo,
   readFileBase64: window.electronAPI?.readFileBase64,
+  attachVideoFile: window.electronAPI?.attachXVideoFile,
   deleteTempFile: window.electronAPI?.deleteTempFile,
   setStatus: setFFmpegStatus,
 });
@@ -508,21 +557,25 @@ const memoryCleaner = SocialDeckMemoryCleaner.createMemoryCleaner({
       xColumnWebViews: x.columnWebViewCount || 0,
       xNotificationReaders: x.notificationReaderCount || 0,
       xNativeReaders: xNative.readers || 0,
+      xNativeReadersSleeping: xNative.sleepingReaders || 0,
       xNativeStatusReaders: xNative.statusReaders || 0,
       xNativePosts: xNative.posts || 0,
     };
   },
-  trimRuntime: () => {
+  trimRuntime: async () => {
+    // 先に使っていない X ページを閉じ、未読数を残す。その後で通知ページを閉じる
+    const xNativeReadersSlept = await xNativeTimelineRuntime?.sleepIdle?.() || 0;
     const blueskyItemsRemoved = bskyColumnsRuntime?.trimAll?.() || 0;
     const desktopNotificationsEnabled = desktopNotificationRuntime
       ?.getSnapshot?.().rules.enabled === true;
     const xNotificationReadersDisposed = desktopNotificationsEnabled
-      ? 0
+      ? releaseIdleXNotificationReaders()
       : xWebViewRuntime?.disposeNotificationReaders?.() || 0;
     const xNative = xNativeTimelineRuntime?.trim?.() || {};
     return {
       blueskyItemsRemoved,
       xNotificationReadersDisposed,
+      xNativeReadersSlept,
       xNativeReadersReloaded: xNative.readersReloaded || 0,
       xNativeStatusReadersDisposed: xNative.statusReadersDisposed || 0,
     };
@@ -862,6 +915,9 @@ const xTimelineTap = X_AUTOMATION_ENABLED && IS_ELECTRON && window.electronAPI?.
 const xNotificationLoader = createXNotificationLoader({
   readBadge: partition => xNativeTimelineRuntime?.readNotificationBadge(partition),
   hasNotificationColumn: partition => xNativeTimelineRuntime?.hasNotificationColumn?.(partition) === true,
+  isReaderAsleep: partition => xNativeTimelineRuntime?.isReaderAsleep?.(partition) === true,
+  releaseReader: partition => xWebViewRuntime.releaseNotificationReader(partition),
+  pauseErrorOf: partition => (xAccountPause.isPaused(partition) ? xPausedError(partition) : null),
   fetchNotifications: ({ accountId, retainReader }) => xWebViewRuntime.listNotifications({
     accountId,
     host: document.getElementById('notif-center-x-readers'),
@@ -910,7 +966,17 @@ xWebViewRuntime = SocialDeckXWebViewRuntime.createXWebViewRuntime({
   getPreloadPath: () => wvPreloadPath,
   allowDevTools: window.electronAPI?.devToolsEnabled === true,
   openImage: openImg,
+  // 止めているアカウントのページは自動で読み込み直さない
+  isPaused: partition => xAccountPause.isPaused(partition),
+  openHomePageForPosting: partition => xNativeTimelineRuntime?.openHomePageForPosting(partition) ?? null,
 });
+// ホームやリストのページで新着が分かるアカウントの、通知専用のページを閉じる。ほかのアカウントと
+// ネイティブ通知カラムのページは、すぐにまた使うので残す
+function releaseIdleXNotificationReaders() {
+  return (state.xs || []).map(xPartitionOf).filter(partition =>
+    xNativeTimelineRuntime?.hasReader(partition) && !xNativeTimelineRuntime.hasNotificationColumn(partition)
+      && xWebViewRuntime.releaseNotificationReader(partition)).length;
+}
 const xPostView = SocialDeckXPostView.createXPostView({
   icons: { reply: SVG.reply, repost: SVG.rt, heart: SVG.heart, more: SVG.more || '', lock: SVG.lock },
   relTime,
@@ -951,6 +1017,8 @@ const xNativeTimelineRuntime = xTimelineTap
       blocksPost: item => muteRules.blocksPost(item),
       columnFilter: (id, post) => matchesColumnFilter(columnFilters.get(id), xPostFacts(post)),
       isBusy: () => xWebViewRuntime.isPosting(),
+      // 回数制限で一時停止している間も、ホームのページで X のボタンを押さない
+      pauseErrorOf: partition => (xAccountPause.isPaused(partition) ? xPausedError(partition) : null),
       createRefreshScript: (destination, options) => SocialDeckXTimelineRefresh.createRefreshScript(destination, options),
       createToggleScript: options => SocialDeckXStatusActions.createToggleScript(options),
       log: (...args) => console.debug('[XNative]', ...args),
@@ -1026,6 +1094,8 @@ const notificationReplyRuntime = SocialDeckNotificationReply.createNotificationR
   getPreloadPath: () => wvPreloadPath,
   getBlueskyAccount: () => state.b,
   getActivationScript: item => notificationCenter.buildXNotificationActivationScript(item.raw),
+  // 保存済みの通知を開くときも、同意していない・止めているアカウントでは通知ページの項目を押さない
+  activationBlockedReason: partition => xAutomationBlockedError(partition)?.message || null,
 });
 const notificationCenterView = SocialDeckNotificationCenterRuntime.createNotificationCenterDomView({
   documentRef: document,
@@ -1132,6 +1202,28 @@ desktopNotificationRuntime = SocialDeckDesktopNotificationRuntime.createDesktopN
     },
   },
 });
+// 消したアカウントの投稿と通知を、同じ partition を使う次のアカウントに見せない。partition がなければ全アカウント。
+// 通知専用のページは、読み取り中でも先に閉じる
+function forgetXAccountData(partition = null) {
+  if (partition) xWebViewRuntime.releaseNotificationReader(partition, { force: true });
+  else xWebViewRuntime.disposeNotificationReaders({ force: true });
+  xNotificationCapture?.forget(partition);
+  xNotificationLoader.forget(partition);
+  xNativeTimelineRuntime?.forgetAccount(partition);
+}
+
+// ログイン情報を消し終わるまではアカウントが残っていて、その間に始まった取得が前のアカウントの内容を
+// 受け取ることがあるので、消した後にもう一度忘れる
+async function clearXAccountData(partition, clearSession) {
+  forgetXAccountData(partition);
+  if (!IS_ELECTRON) return false;
+  try {
+    return await clearSession();
+  } finally {
+    forgetXAccountData(partition);
+  }
+}
+
 const accountSessionView = SocialDeckAccountSessionRuntime.createAccountSessionDomView({
   documentRef: document,
   escape: esc,
@@ -1149,22 +1241,8 @@ accountSessionRuntime = SocialDeckAccountSessionRuntime.createAccountSessionRunt
     initializeTheme: partition => IS_ELECTRON
       ? window.electronAPI?.initializeXSessionTheme?.(partition)
       : Promise.resolve(false),
-    clear: partition => {
-      xNativeTimelineRuntime?.forgetAccount(partition);
-      xNotificationLoader.forget(partition);
-      xNotificationCapture?.forget(partition);
-      return IS_ELECTRON
-        ? window.electronAPI?.clearXSession?.(partition)
-        : Promise.resolve(false);
-    },
-    clearAll: () => {
-      xNativeTimelineRuntime?.forgetAccount();
-      xNotificationLoader.forget();
-      xNotificationCapture?.forget();
-      return IS_ELECTRON
-        ? window.electronAPI?.clearAllXSessions?.()
-        : Promise.resolve(false);
-    },
+    clear: partition => clearXAccountData(partition, () => window.electronAPI?.clearXSession?.(partition)),
+    clearAll: () => clearXAccountData(null, () => window.electronAPI?.clearAllXSessions?.()),
     sync: accounts => {
       xWebViewRuntime.syncAccounts(accounts);
       xAccounts.refreshUserIds(accounts);
@@ -1667,14 +1745,20 @@ async function openXNotificationCenterItem(item) {
   const targetCol = goToXNotifCol(accountIndex, { webView: true });
   const columnId = targetCol?.id?.replace(/^col-/, '');
   if (!columnId) return false;
+  const blocked = xAutomationBlockedError(xPartitionOf(account, accountIndex));
 
   try {
     const result = await xWebViewRuntime.openNotificationTarget({
       columnId,
       item,
       notificationUrl: 'https://x.com/notifications',
-      activationScript: notificationCenter.buildXNotificationActivationScript(item.raw),
+      // 同意していない・止めているアカウントでは、通知ページを開くだけで項目は押さない
+      activationScript: blocked ? null : notificationCenter.buildXNotificationActivationScript(item.raw),
     });
+    if (result.status === 'page-only') {
+      toast(`${blocked.message}。通知ページを開きました`);
+      return true;
+    }
     if (result.status !== 'opened') {
       toast('対象のポストを通知ページで見つけられませんでした');
       return false;
@@ -1803,17 +1887,15 @@ function createUiActionHandlers() {
     'open-x-post': () => openXPost(),
     'open-x-automation-consent': () => xAutomationConsent.open(),
     'resume-x-account': ({ dataset }) => {
-      const stopped = xAccountPause.isStopped(dataset.partition);
-      xAccountPause.resume(dataset.partition);
       xAutomationConsent.close();
-      // 停止中は画面外の X ページを閉じているので読み込み直す。一時停止なら予約をし直すだけ
-      if (stopped) location.reload();
-      else resumeXAccount(dataset.partition);
+      // 再開したら Main がすべてのウィンドウに知らせ、applyXPauseChange で読み込み直すか予約をし直す
+      window.electronAPI?.resumeXAccount?.(dataset.partition)?.catch?.(() => {});
     },
     'decide-x-automation': ({ dataset }) => {
       xAutomationSetting.set(dataset.decision);
       xAutomationConsent.close();
-      // 動いている機能と選択が食い違うときだけ読み込み直す
+      // 動いている機能と選択が食い違うときだけ読み込み直す。読み込み直した画面が Main に知らせ、
+      // ほかのウィンドウも読み込み直す
       if (xAutomationSetting.isEnabled() !== X_AUTOMATION_ENABLED) location.reload();
     },
     'open-b-post': () => openComp(),
@@ -1946,7 +2028,14 @@ xLoginStatesReady.then(() => desktopNotificationRuntime.start()).catch(() => {})
 fileDragShield.attach();
 columnReorderRuntime.attach();
 
-window.electronAPI?.onXAccountRestricted?.(({ partition, reason, operation }) => stopXAccount(partition, reason, { operation }));
+// どのウィンドウが止めても・再開しても、Main がすべてのウィンドウに知らせる
+window.electronAPI?.onXAccountPauseChanged?.(applyXPauseChange);
+// 同意の有無を Main に知らせる（X のページの新着ボタンなどの操作に使う）。別のウィンドウで選択が
+// 変わったら、この画面も読み込み直して合わせる
+window.electronAPI?.reportXAutomation?.(X_AUTOMATION_ENABLED)?.catch?.(() => {});
+window.electronAPI?.onXAutomationChanged?.(({ enabled }) => {
+  if (enabled !== X_AUTOMATION_ENABLED) location.reload();
+});
 // 前回の起動中に始まった一時停止は、残り時間の後に再開する
 xAccountPause.list().forEach(entry => scheduleXResume(entry.partition));
 
@@ -1967,11 +2056,13 @@ let windowHidden = false;
 function setWindowHidden(hidden) {
   if (hidden === windowHidden) return;
   windowHidden = hidden;
+  xNativeTimelineRuntime?.setWindowHidden(hidden);
   if (hidden) {
     // バックグラウンド: 全タイマーを一時停止
     columnLifecycle.pauseRefresh();
     notificationRuntime.stopPoll();
     memoryCleaner.stop();
+    releaseIdleXNotificationReaders();
   } else {
     // フォアグラウンド復帰: タイマーを再開のみ（即時更新はしない）
     // ShareX等のキャプチャツールがフォーカスを一瞬奪うと誤発火するため
@@ -2001,4 +2092,4 @@ Promise.all([xLoginStatesReady, webviewPreloadReady]).then(() => {
 
 // Integration tests import these live bindings; no renderer state is published on window.
 export { xWebViewRuntime, accountSessionRuntime, notificationCenterRuntime, replyNotificationRuntime,
-  notificationCenter, state, columnShellRuntime, columnLifecycle, desktopNotificationRuntime, removeCol };
+  notificationCenter, state, columnShellRuntime, columnLifecycle, desktopNotificationRuntime, removeCol, xAccountPause };

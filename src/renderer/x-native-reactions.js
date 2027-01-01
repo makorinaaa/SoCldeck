@@ -11,6 +11,8 @@
     log = () => {},
     confirmAction = () => true,
     isBusy = () => false,
+    // 止めているアカウントでは、ホームのページでも投稿ページでも X のボタンを押さない
+    pauseErrorOf = () => null,
     createToggleScript = null,
     getReader = () => null,
     updatePost = () => {},
@@ -41,6 +43,11 @@
       const field = kind === 'like' ? 'liked' : 'reposted';
       const countField = kind === 'like' ? 'like' : 'repost';
       const active = !post.viewer?.[field];
+      const paused = pauseErrorOf(partition);
+      if (paused) {
+        intents.onOutcome?.({ kind, status: 'failed', active, error: paused });
+        return;
+      }
       pendingReactions.set(key, { active });
       renderPartition(partition);
       try {
@@ -97,16 +104,25 @@
       const reader = getReader(partition);
       if (!createToggleScript || !reader || reader.status !== 'ready' || reader.webContentsId === null
         || reader.switching || isBusy()) return 'skipped';
+      // 押している途中でページを閉じると、反映されたかどうかが分からなくなる
+      reader.inUse += 1;
       try {
         return await reader.webview.executeJavaScript(createToggleScript({ statusId: post.id, action: kind, active }));
       } catch {
         return 'failed';
+      } finally {
+        reader.inUse -= 1;
       }
     }
 
     async function deletePost(post, partition) {
       const key = `${partition}|${post.id}`;
       if (deleting.has(key) || !statusRuntime?.remove) return;
+      const paused = pauseErrorOf(partition);
+      if (paused) {
+        intents.onOutcome?.({ kind: 'delete', status: 'failed', error: paused });
+        return;
+      }
       if (!confirmAction('このポストを削除しますか？この操作は取り消せません。')) return;
       deleting.add(key);
       renderPartition(partition);
