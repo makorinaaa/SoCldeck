@@ -140,7 +140,7 @@ test('a changed post is rebuilt alone and removed posts disappear', async () => 
   assert.match(host.children[2].html, /999/);
 });
 
-test('the status page is released after it sits idle', async () => {
+for (const [label, idleMs, expectedMs] of [['the given time', 1000, 1000], ['45 seconds by default', null, 45_000]]) test(`the status page is released after it sits idle for ${label}`, async () => {
   const window = load();
   const timers = [];
   let removed = false;
@@ -159,13 +159,13 @@ test('the status page is released after it sits idle', async () => {
     tap: { attach: async () => true, detach: async () => true },
     setTimeoutFn: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimeoutFn: () => {},
-    idleMs: 1000,
+    ...(idleMs ? { idleMs } : {}),
   });
   const pending = runtime.run('persist:x-0', { id: '1', url: 'https://x.com/a/status/1' });
   await Promise.all((listeners['dom-ready'] || []).map(fn => fn()));
   await pending;
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(timers.at(-1).ms, 1000);
+  assert.equal(timers.at(-1).ms, expectedMs);
   assert.equal(runtime.partitionOf(9), 'persist:x-0');
   timers.at(-1).fn();
   assert.equal(removed, true);

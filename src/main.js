@@ -1,5 +1,11 @@
 const { app, BrowserWindow, ipcMain, session, Menu, shell, dialog, Notification, safeStorage, net, webContents, screen, globalShortcut } = require('electron');
 const path = require('node:path');
+const { appendJsFlags } = require('./main/js-flags');
+
+// V8 のヒープを、速さより小ささを優先して使う。画面外の X ページを含むすべての画面に効く。
+// 起動時に js-flags が指定されていれば、それに足す
+appendJsFlags(app.commandLine, ['--optimize-for-size']);
+
 const fs = require('node:fs');
 const { createWorkspaceBackupFiles } = require('./main/workspace-backup-files');
 const { createAppConfigStore } = require('./main/app-config-store');
@@ -16,6 +22,8 @@ const {
   resolveWindowsNotificationIdentity,
 } = require('./main/desktop-notification-service');
 const { createXVideoFileService } = require('./main/x-video-file');
+const { createXVideoFileAccess } = require('./main/x-video-file-access');
+const { createXWebviewFileAttach } = require('./main/x-webview-file-attach');
 const { denyWebviewPermissions } = require('./main/webview-permission-policy');
 const { createWebviewBrowserIdentityPolicy } = require('./main/webview-browser-identity');
 const { createBlueskySessionVault } = require('./main/bluesky-session-vault');
@@ -26,7 +34,10 @@ const { createBlueskyVideoFileService } = require('./main/bluesky-video-file');
 const { createMemoryMetricsService } = require('./main/memory-metrics');
 const { createXTimelineTap } = require('./main/x-timeline-tap');
 const { createXRestrictionMonitor } = require('./main/x-restriction-monitor');
+const { createXAccountPauseStore } = require('./main/x-account-pause');
+const { createXAutomationControl } = require('./main/x-automation-control');
 const {
+  isTrustedIpcSender,
   registerTrustedIpcHandler,
   secureApplicationWebContents,
   secureWebviewContents,
@@ -35,6 +46,7 @@ const { autoUpdater } = require('electron-updater');
 
 const workspaceBackupFiles = createWorkspaceBackupFiles({ dialog });
 const xVideoFiles = createXVideoFileService({ isPackaged: app.isPackaged });
+const xVideoFileAccess = createXVideoFileAccess({ files: xVideoFiles });
 
 const APP_USER_MODEL_ID = 'com.socialdeck.app';
 if (process.platform === 'win32') {
@@ -54,11 +66,38 @@ const ADBLOCK_CACHE = path.join(app.getPath('userData'), 'adblocker-cache.bin');
 
 let blocker = null;
 const X_PAGE_DIAGNOSTICS_PATH = path.join(app.getPath('userData'), 'x-page-diagnostics.json');
-// X のアカウントの制限・本人確認を見つけたら、そのアカウントの X の自動操作を止めるよう renderer に知らせる
+const X_ACCOUNT_PAUSE_PATH = path.join(app.getPath('userData'), 'x-account-pause.json');
+
+function xPartitionOfContents(contents) {
+  return xAccountRuntime.getPartitions()
+    .find(partition => session.fromPartition(partition) === contents.session) || null;
+}
+
+// X の自動化機能への同意と、アカウントの停止状態。変わったらメイン画面・ウィジェット・X のページに知らせる
+function sendXAutomationState(contents, partition = xPartitionOfContents(contents)) {
+  if (!partition || contents.isDestroyed()) return;
+  contents.send('socialdeck-x-automation', { allowed: xAutomationControl.allowsPage(partition) });
+}
+const xAutomationControl = createXAutomationControl({
+  store: createXAccountPauseStore({
+    load: () => (fs.existsSync(X_ACCOUNT_PAUSE_PATH) ? fs.readFileSync(X_ACCOUNT_PAUSE_PATH, 'utf8') : null),
+    save: text => fs.writeFileSync(X_ACCOUNT_PAUSE_PATH, text),
+  }),
+  sendToWindows: (channel, payload) => [mainWindow, widgetWindowController.window].forEach(window => {
+    if (window && !window.isDestroyed()) window.webContents.send(channel, payload);
+  }),
+  notifyPages: target => webContents.getAllWebContents().forEach(contents => {
+    if (contents.isDestroyed() || contents.getType() !== 'webview') return;
+    const partition = xPartitionOfContents(contents);
+    if (partition && (target === null || partition === target)) sendXAutomationState(contents, partition);
+  }),
+});
+xAutomationControl.start();
+// X のアカウントの制限・本人確認を見つけたら、そのアカウントの X の自動操作を止める
 const xRestrictionMonitor = createXRestrictionMonitor({
-  partitionOf: contents => xAccountRuntime.getPartitions()
-    .find(partition => session.fromPartition(partition) === contents.session) || null,
+  partitionOf: xPartitionOfContents,
   fromId: id => webContents.fromId(id),
+  onRestricted: ({ partition, reason, operation }) => xAutomationControl.pause(partition, reason, { operation }),
 });
 const xPageDiagnostics = createXPageDiagnostics({
   save: data => fs.promises.writeFile(X_PAGE_DIAGNOSTICS_PATH, JSON.stringify(data)),
@@ -287,6 +326,8 @@ app.on('web-contents-created', (_, contents) => {
   if (contents.getType() === 'webview') {
     xPageDiagnostics.attachContents(contents);
     xRestrictionMonitor.watch(contents);
+    // X のページの preload は、操作してよいと知らされるまで新着ボタンなどを押さない
+    contents.on('dom-ready', () => sendXAutomationState(contents));
     denyWebviewPermissions(contents.session);
     secureWebviewContents(contents, { openExternalUrl });
     webviewBrowserIdentity.apply(contents);
@@ -330,6 +371,19 @@ handleTrustedIpc('get-x-account-id', async (_, partition) => {
   return getXSessionUserId(session.fromPartition(partition));
 });
 
+// X の自動化機能への同意（画面が起動時と変更時に知らせる）と、アカウントの停止・再開
+handleTrustedIpc('report-x-automation', (_, enabled) => xAutomationControl.setEnabled(enabled === true));
+handleTrustedIpc('pause-x-account', (_, partition, reason, operation) =>
+  xAutomationControl.pause(partition, reason, { operation }));
+handleTrustedIpc('resume-x-account', (_, partition) => xAutomationControl.resume(partition));
+// 画面は起動時に停止状態を同期で受け取る（受け取る前に X を操作しないため）
+ipcMain.on('load-x-account-pause', (event, legacy) => {
+  const trusted = isTrustedIpcSender(event, INDEX_PATH)
+    && [mainWindow, widgetWindowController.window].some(window =>
+      window && !window.isDestroyed() && window.webContents === event.sender);
+  event.returnValue = trusted ? xAutomationControl.load(typeof legacy === 'string' ? legacy : null) : {};
+});
+
 // Hidden X WebViews owned by this window may expose their timeline responses.
 function resolveOwnedXWebview(sender, webContentsId) {
   const id = Number(webContentsId);
@@ -341,6 +395,16 @@ function resolveOwnedXWebview(sender, webContentsId) {
     .some(partition => session.fromPartition(partition) === contents.session);
   return isXSession ? contents : null;
 }
+
+// 投稿する動画を、X のページの投稿欄へパスで添付する。画面はパスではなく、Main が発行したトークンで動画を指す
+const xWebviewFileAttach = createXWebviewFileAttach({
+  resolveContents: resolveOwnedXWebview,
+  allowsPage: contents => xAutomationControl.allowsPage(xPartitionOfContents(contents)),
+  resolveVideoFile: token => xVideoFileAccess.resolve(token),
+});
+handleTrustedIpc('register-video-file', (_, filePath) => xVideoFileAccess.register(filePath));
+handleTrustedIpc('x-attach-video-file', (event, webContentsId, fileToken, submissionToken) =>
+  xWebviewFileAttach.attach(event.sender, webContentsId, fileToken, submissionToken));
 
 handleTrustedIpc('x-timeline-attach', (event, webContentsId) => {
   const contents = resolveOwnedXWebview(event.sender, webContentsId);
@@ -437,12 +501,12 @@ handleTrustedIpc('clear-memory', async () => {
 });
 
 // ── 動画トリミング（検証済みFFmpeg / メインプロセスで実行）──
-handleTrustedIpc('trim-video', (_, input) => xVideoFiles.trim(input));
+handleTrustedIpc('trim-video', (event, input) => xVideoFileAccess.trim(event.sender, input));
 
 handleTrustedIpc('get-memory-metrics', () => memoryMetricsService.snapshot());
 
-handleTrustedIpc('delete-temp-file', (_, filePath) => xVideoFiles.remove(filePath));
-handleTrustedIpc('read-file-base64', (_, filePath) => xVideoFiles.readDataUrl(filePath));
+handleTrustedIpc('delete-temp-file', (_, filePath) => xVideoFileAccess.remove(filePath));
+handleTrustedIpc('read-file-base64', (_, filePath) => xVideoFileAccess.readDataUrl(filePath));
 
 // ── アプリ起動 ──
 app.whenReady().then(async () => {

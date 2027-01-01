@@ -47,7 +47,7 @@ function createWebView({ id = '', partition = '', src = '' } = {}) {
   };
 }
 
-function createHarness({ loginPending = false, loginGate = null, allowDevTools = false, realTimers = false, deferTimers = false, notificationCapture = null, getFontSize } = {}) {
+function createHarness({ loginPending = false, loginGate = null, allowDevTools = false, realTimers = false, deferTimers = false, notificationCapture = null, getFontSize, isPaused, openHomePageForPosting } = {}) {
   const elements = new Map();
   const webviews = [];
   const columns = [];
@@ -98,6 +98,8 @@ function createHarness({ loginPending = false, loginGate = null, allowDevTools =
     setTimeoutFn: deferTimers ? () => 1 : realTimers ? setTimeout : fn => { fn(); return 1; },
     clearTimeoutFn: realTimers ? clearTimeout : () => {},
     notificationCapture,
+    ...(isPaused ? { isPaused } : {}),
+    ...(openHomePageForPosting ? { openHomePageForPosting } : {}),
   });
   return { runtime, elements, webviews, columns };
 }
@@ -637,4 +639,215 @@ test('an account whose X data stops arriving reports it, then reads the page', a
 
   await assert.rejects(harness.read(), /Xから通知データが届きませんでした/);
   assert.deepEqual(JSON.parse(JSON.stringify(await harness.read())), [{ text: 'from the page' }]);
+});
+
+// 2つのアカウントのホームと、通知でもホームでもないカラム
+function createPausableColumns() {
+  const paused = new Set();
+  const harness = createHarness({ deferTimers: true, isPaused: partition => paused.has(partition) });
+  const add = (name, partition, definitionId) => {
+    const webview = createWebView({ id: `wv-${name}`, partition, src: 'https://x.com/home' });
+    harness.webviews.push(webview);
+    harness.elements.set(webview.id, webview);
+    harness.elements.set(`col-${name}`, { dataset: { definitionId } });
+    return webview;
+  };
+  const home = add('x-home', 'persist:x-0', 'x-home-new');
+  const search = add('x-search', 'persist:x-0', 'x-search');
+  const other = add('x-other', 'persist:x-1', 'x-home-new');
+  harness.runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }, { username: '@bob', partition: 'persist:x-1' }]);
+  return { ...harness, paused, home, search, other };
+}
+
+test('updates queued while posting are dropped for an account that was stopped in the meantime', async () => {
+  const { runtime, paused, home, search, other } = createPausableColumns();
+  await runtime.withPosting(async () => {
+    assert.equal(await runtime.refreshNavigation('x-home'), 'queued');
+    assert.equal((await runtime.reload('x-search')).status, 'queued');
+    assert.equal(await runtime.refreshNavigation('x-other'), 'queued');
+    paused.add('persist:x-0');
+  });
+  assert.deepEqual([home.scripts, home.loads, home.reloadCount], [[], [], undefined]);
+  assert.deepEqual([search.scripts, search.loads, search.reloadCount], [[], [], undefined]);
+  assert.deepEqual(other.scripts, ['refresh:home'], 'the other account updates as usual');
+
+  // 再開した後に、捨てた予約が動き出さない
+  paused.clear();
+  await runtime.withPosting(async () => {});
+  assert.equal(search.reloadCount, undefined);
+});
+
+test('automatic updates skip a stopped account, while the user can still reload its page', async () => {
+  const { runtime, paused, home, search } = createPausableColumns();
+  paused.add('persist:x-0');
+  assert.equal(await runtime.refreshNavigation('x-home'), 'paused');
+  assert.equal((await runtime.reload('x-search')).status, 'paused');
+  assert.deepEqual([...await runtime.refreshAccount('@alice')].map(result => result.status), ['paused', 'paused']);
+  assert.deepEqual([home.scripts, home.reloadCount, search.reloadCount], [[], undefined, undefined]);
+
+  // 再試行ボタンと、カラムの見出しのクリック
+  assert.equal((await runtime.reload('x-search', { silent: false })).status, 'reloading');
+  await runtime.navigateToStart('x-search', 'https://x.com/home');
+  assert.equal(search.reloadCount, 2);
+});
+
+// 取得の登録と取り外しを記録する、開いたままの通知専用ページ
+async function openNotificationReader() {
+  const detached = [];
+  let finish = null;
+  let held = false;
+  const notificationCapture = {
+    attach: async () => true,
+    detach: async id => { detached.push(id); },
+    mode: () => 'captured',
+    wait: () => (held ? new Promise(resolve => { finish = () => resolve([{ text: 'late' }]); }) : Promise.resolve([{ text: 'liked' }])),
+    last: () => [],
+    hasCaptured: () => true,
+    missed: () => 'captured',
+  };
+  const harness = createHarness({ notificationCapture });
+  harness.runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }]);
+  const host = { appendChild(webview) { harness.elements.set(webview.id, webview); } };
+  const read = () => harness.runtime.listNotifications({ accountId: '@alice', host, script: 'extract', retainReader: true, refreshReader: true, forceHidden: true });
+  const reading = read();
+  const [reader] = harness.webviews;
+  reader.getWebContentsId = () => 31;
+  reader.emit('dom-ready');
+  await reading;
+  return { ...harness, reader, detached, read, hold: () => { held = true; }, finish: () => finish() };
+}
+
+test('releasing a notification page detaches its capture once and leaves other accounts alone', async () => {
+  const { runtime, webviews, reader, detached } = await openNotificationReader();
+  const other = createWebView({ id: 'x-notif-reader-1', partition: 'persist:x-1', src: 'https://x.com/notifications' });
+  const column = createWebView({ id: 'wv-x-notif', partition: 'persist:x-0', src: 'https://x.com/notifications' });
+  webviews.push(other, column);
+  assert.equal(runtime.releaseNotificationReader('persist:x-0'), true);
+  assert.equal(reader.removed, true);
+  assert.deepEqual(detached, [31]);
+  assert.equal(other.removed, undefined);
+  assert.equal(column.removed, undefined, 'a visible Column is never released');
+  assert.equal(runtime.releaseNotificationReader('persist:x-0'), false);
+  assert.deepEqual(detached, [31]);
+});
+
+test('a notification page being read is released only when the account is stopped', async () => {
+  const { runtime, reader, detached, read, hold, finish } = await openNotificationReader();
+  hold();
+  // 通知タブを押した後、X の応答を待っているところ
+  reader.executeJavaScript = async () => 'notifications-clicked';
+  const reading = read().catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runtime.releaseNotificationReader('persist:x-0'), false);
+  assert.equal(reader.removed, undefined);
+  assert.equal(runtime.releaseNotificationReader('persist:x-0', { force: true }), true);
+  assert.equal(reader.removed, true);
+  assert.deepEqual(detached, [31]);
+  finish();
+  await reading;
+});
+
+test('Compose opens a sleeping Home page before other X Columns and counts as posting while it waits', async () => {
+  const opened = [];
+  let wake = null;
+  const { runtime, webviews } = createHarness({
+    openHomePageForPosting: partition => { opened.push(partition); return new Promise(resolve => { wake = resolve; }); },
+  });
+  runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }]);
+  const notifications = createWebView({ id: 'wv-x-notif', partition: 'persist:x-0', src: 'https://x.com/notifications' });
+  const reader = createWebView({ id: 'x-home-reader-persist_x-0', partition: 'persist:x-0', src: 'https://x.com/home' });
+  webviews.push(notifications);
+  const used = [];
+  const compose = () => runtime.executeCompose({ accountId: '@alice' }, {}, async (request, context) => used.push(context.webview));
+  const posting = compose();
+  await Promise.resolve();
+  assert.deepEqual(opened, ['persist:x-0']);
+  assert.equal(runtime.isPosting(), true);
+  assert.deepEqual(used, []);
+  wake(reader);
+  await posting;
+  assert.deepEqual(used, [reader]);
+  assert.equal(runtime.isPosting(), false);
+
+  // ホームのカラムがないアカウントでは、これまでどおりほかのカラムを使う
+  const fallback = compose();
+  await Promise.resolve();
+  wake(null);
+  await fallback;
+  assert.deepEqual(used, [reader, notifications]);
+});
+
+test('Compose never uses the hidden notification page', async () => {
+  const { runtime, webviews } = createHarness();
+  runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }]);
+  const notificationReader = createWebView({ id: 'x-notif-reader-0', partition: 'persist:x-0', src: 'https://x.com/notifications' });
+  webviews.push(notificationReader);
+  const used = [];
+  const compose = () => runtime.executeCompose({ accountId: '@alice' }, {}, async (request, context) => used.push(context.webview));
+  await assert.rejects(compose(), /requires a Home Column/);
+  const search = createWebView({ id: 'wv-x-search', partition: 'persist:x-0', src: 'https://x.com/search?q=a' });
+  webviews.push(search);
+  await compose();
+  assert.deepEqual(used, [search]);
+});
+
+test('a page being posted from is not released until the post ends', async () => {
+  const page = createWebView({ id: 'x-notif-reader-0', partition: 'persist:x-0', src: 'https://x.com/notifications' });
+  const { runtime, webviews } = createHarness({ openHomePageForPosting: async () => page });
+  webviews.push(page);
+  runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }]);
+  await runtime.executeCompose({ accountId: '@alice' }, {}, async () => {
+    assert.equal(runtime.releaseNotificationReader('persist:x-0'), false);
+    assert.equal(runtime.disposeNotificationReaders(), 0);
+    assert.equal(page.removed, undefined);
+  });
+  assert.equal(runtime.releaseNotificationReader('persist:x-0'), true);
+  assert.equal(page.removed, true);
+});
+
+test('Compose never takes the hidden Home page from the document when its readiness can be checked', async () => {
+  let answer = null;
+  const opened = [];
+  const { runtime, webviews } = createHarness({
+    openHomePageForPosting: async partition => { opened.push(partition); return answer(); },
+  });
+  runtime.syncAccounts([{ username: '@alice', partition: 'persist:x-0' }]);
+  const reader = createWebView({ id: 'x-home-reader-persist_x-0', partition: 'persist:x-0', src: 'https://x.com/home' });
+  const notifications = createWebView({ id: 'wv-x-notif', partition: 'persist:x-0', src: 'https://x.com/notifications' });
+  webviews.push(reader, notifications);
+  const used = [];
+  const compose = () => runtime.executeCompose({ accountId: '@alice' }, {}, async (request, context) => used.push(context.webview));
+
+  answer = () => { throw new Error('X のホームを開けませんでした'); };
+  await assert.rejects(compose(), /X のホームを開けませんでした/);
+  assert.deepEqual(used, [], 'a page that is not ready is never used');
+  answer = () => reader;
+  await compose();
+  assert.deepEqual(used, [reader]);
+  // ログインしていないページは null になる。画面外のページではなく、表示中のカラムを使う
+  answer = () => null;
+  await compose();
+  assert.deepEqual(used, [reader, notifications]);
+  assert.deepEqual(opened, Array(3).fill('persist:x-0'));
+
+  // 表示中の X のホームがあれば、画面外のページは開かない
+  const home = createWebView({ id: 'wv-x-home', partition: 'persist:x-0', src: 'https://x.com/home' });
+  webviews.push(home);
+  await compose();
+  assert.deepEqual(used.at(-1), home);
+  assert.equal(opened.length, 3);
+});
+
+test('removing every account closes the notification pages that are being read too', async () => {
+  const { runtime, reader, detached, read, hold, finish } = await openNotificationReader();
+  hold();
+  reader.executeJavaScript = async () => 'notifications-clicked';
+  const reading = assert.rejects(read(), /通知ページを閉じた/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runtime.disposeNotificationReaders(), 0);
+  assert.equal(runtime.disposeNotificationReaders({ force: true }), 1);
+  assert.equal(reader.removed, true);
+  assert.deepEqual(detached, [31]);
+  finish();
+  await reading;
 });

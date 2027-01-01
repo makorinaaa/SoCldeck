@@ -33,7 +33,7 @@
       const imageClass = ['', 'n1', 'n2', 'n3', 'n4'][Math.min(imageUrls.length, 4)];
       const imageHtml = imageUrls.length
         ? `<div class="p-imgs ${imageClass}" data-urls="${escapeHtml(JSON.stringify(imageUrls))}">${imageUrls.map((url, index) => (
-            `<img src="${escapeHtml(images[index].thumb || images[index].fullsize || url)}" alt="${escapeHtml(images[index].alt || '')}" loading="lazy" style="cursor:zoom-in" data-bsky-image-index="${index}">`
+            `<img src="${escapeHtml(images[index].thumb || images[index].fullsize || url)}" alt="${escapeHtml(images[index].alt || '')}" loading="lazy" decoding="async" style="cursor:zoom-in" data-bsky-image-index="${index}">`
           )).join('')}</div>`
         : '';
       const video = post.embed?.playlist

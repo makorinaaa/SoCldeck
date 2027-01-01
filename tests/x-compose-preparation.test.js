@@ -142,3 +142,41 @@ test('blocks delivery when stale X compose content cannot be cleared', async () 
   assert.equal(clearAttempts, 1);
   assert.equal(removeAttempts, 1);
 });
+
+test('marks the composer it emptied with the submission token and removes older markers', async () => {
+  const TOKEN = 'submission-token-0001';
+  const runtime = loadPreparationRuntime();
+  const element = attributes => ({
+    attributes: new Map(Object.entries(attributes)),
+    textContent: '',
+    parentElement: { parentElement: null, querySelector: selector => (selector === '[data-testid="toolBar"]' ? {} : null) },
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    removeAttribute(name) { this.attributes.delete(name); },
+  });
+  const run = async (options, { found = true } = {}) => {
+    const composer = element({ 'data-sd-compose-submit': 'pending' });
+    const other = element({ 'data-sd-compose-token': 'left-by-an-old-post' });
+    const input = element({ 'data-sd-file-input-token': 'left-by-an-old-post' });
+    const result = await vm.runInNewContext(runtime.createPreparationScript({ maxChecks: 1, ...options }), {
+      document: {
+        querySelector: selector => (selector === '[data-testid="tweetTextarea_0"]' && found ? composer : null),
+        querySelectorAll: selector => [composer, other, input].filter(item => item.attributes.has(selector.slice(1, -1))),
+      },
+      window: {},
+      setTimeout: callback => callback(),
+    });
+    return { status: result.status, markers: [composer, other, input].map(item => [...item.attributes]) };
+  };
+
+  assert.deepEqual(await run({ submissionToken: TOKEN }), {
+    status: 'ready', markers: [[['data-sd-compose-token', TOKEN]], [], []],
+  });
+  // トークンを渡さなければ、目印には触れない
+  assert.deepEqual((await run()).markers, [
+    [], [['data-sd-compose-token', 'left-by-an-old-post']], [['data-sd-file-input-token', 'left-by-an-old-post']],
+  ]);
+  assert.equal((await run({ submissionToken: TOKEN }, { found: false })).status, 'blocked');
+  for (const submissionToken of ['', 'short', 'quote"]-and-more-text']) {
+    assert.throws(() => runtime.createPreparationScript({ submissionToken }), /識別子/);
+  }
+});

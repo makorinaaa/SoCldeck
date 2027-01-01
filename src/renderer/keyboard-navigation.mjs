@@ -2,6 +2,8 @@
 // Bluesky posts and notifications are rendered with tabindex, so the focused
 // element is the selection; X columns are WebViews and keep X's own shortcuts.
 const ITEM_SELECTOR = '.post, .notif';
+// 画面から離れた X の投稿の代わりに置いてある空き。フォーカスすると投稿に置き換わる（x-native-column-view.js）
+const SLOT_SELECTOR = '[data-slot-id]';
 const DETAIL_ID = 'bsky-post-detail';
 const POST_ACTION_KEYS = { l: 'like', t: 'repost', r: 'reply' };
 
@@ -33,13 +35,14 @@ function createKeyboardNavigation({ documentRef, actions = {} }) {
   }
 
   function itemsIn(scope) {
-    return scope ? Array.from(scope.querySelectorAll(ITEM_SELECTOR)).filter(item => !item.hidden) : [];
+    return scope ? Array.from(scope.querySelectorAll(`${ITEM_SELECTOR}, ${SLOT_SELECTOR}`)).filter(item => !item.hidden) : [];
   }
 
   function focusItem(item) {
     if (!item) return false;
     item.focus?.({ preventScroll: true });
-    item.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    const shown = item.isConnected === false ? currentItem() : item;
+    shown?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     return true;
   }
 

@@ -49,6 +49,8 @@ function createColumnMounts({
   function mountWebView(config, partition) {
     const { hosts } = mountShell(config, {
       kind: 'x',
+      // どのアカウントのカラムか。止めているアカウントの自動更新を止めるのに使う
+      metadata: { partition },
       indicatorColor: X_INDICATOR,
       actions: ['collapse', 'back', 'refresh', settingsAction('wv'), 'remove'],
       hosts: [{ name: 'content', className: 'col-webview', style: { position: 'relative' } }],

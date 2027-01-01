@@ -1,9 +1,10 @@
+const { X_DATA_HOSTS, graphqlOperation } = require('./x-graphql-operation');
+
+const DETAIL_OPERATIONS = new Set(['TweetDetail', 'TweetResultByRestId', 'TweetResultsByRestIds']);
+
 function operation(url) {
-  try {
-    const parsed = new URL(url);
-    if (!['x.com', 'api.x.com', 'twitter.com', 'api.twitter.com'].includes(parsed.hostname)) return null;
-    return parsed.pathname.match(/\/graphql\/[^/]+\/(TweetDetail|TweetResultByRestId|TweetResultsByRestIds)$/)?.[1] || null;
-  } catch { return null; }
+  const name = graphqlOperation(url);
+  return DETAIL_OPERATIONS.has(name) ? name : null;
 }
 
 function pageKind(url) {
@@ -16,12 +17,7 @@ function pageKind(url) {
 
 // Only these requests can be detail operations, so the session hooks leave every other
 // request (images, video, scripts) alone instead of calling into the main process.
-const GRAPHQL_URLS = [
-  '*://x.com/*graphql/*',
-  '*://api.x.com/*graphql/*',
-  '*://twitter.com/*graphql/*',
-  '*://api.twitter.com/*graphql/*',
-];
+const GRAPHQL_URLS = X_DATA_HOSTS.map(host => `*://${host}/*graphql/*`);
 
 // Store timing and outcomes only: never URLs, request bodies, cookies, or headers.
 // save runs while the app is in use and may be asynchronous; saveSync runs on quit.
@@ -65,8 +61,7 @@ function createXPageDiagnostics({ save, saveSync = save, now = Date.now, setTime
       try { observeResponse(details); } catch {}
       // どの操作が回数制限を受けたかを残す（URL は残さず、操作名だけ）
       if (details.statusCode === 429) {
-        const name = String(details.url || '').match(/\/graphql\/[^/?]+\/([A-Za-z]+)(?:[?#]|$)/)?.[1] || 'unknown';
-        record({ type: 'rate-limit', view: details.webContentsId, operation: name });
+        record({ type: 'rate-limit', view: details.webContentsId, operation: graphqlOperation(details.url) || 'unknown' });
       }
       complete(details);
     });

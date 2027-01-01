@@ -8,8 +8,8 @@ const { normalizeTimelineResponse } = require('../src/main/x-timeline-normalizer
 
 const plain = value => JSON.parse(JSON.stringify(value));
 
-function load() {
-  const context = { window: {}, URL };
+function load({ warnings = [] } = {}) {
+  const context = { window: {}, URL, console: { ...console, warn: (...args) => warnings.push(args.join(' ')) } };
   for (const name of ['html-escape.js', 'x-post-view.js', 'x-native-posts.js', 'x-native-page-scripts.js', 'x-native-column-view.js', 'x-native-detail.js', 'x-native-reactions.js', 'x-native-notifications.js', 'x-native-readers.js', 'x-native-timeline-runtime.js']) {
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', name), 'utf8'), context);
   }
@@ -27,7 +27,7 @@ function createListenerTarget(extra = {}) {
   };
 }
 
-function createHarness({ attachResult = true, now = () => 1_000_000, refreshResult = null, setTimeoutFn = () => 0, isAuthenticated = async () => true, columnFilter = null } = {}) {
+function createHarness({ attachResult = true, now = () => 1_000_000, refreshResult = null, setTimeoutFn = () => 0, isAuthenticated = async () => true, columnFilter = null, pauseErrorOf = () => null, execute = null, intents = {} } = {}) {
   const window = load();
   const webviews = [];
   const readerHost = { children: [], appendChild(child) { this.children.push(child); } };
@@ -46,6 +46,7 @@ function createHarness({ attachResult = true, now = () => 1_000_000, refreshResu
         loadURL(url) { this.loads.push(url); return Promise.resolve(); },
         executeJavaScript(script) {
           this.scripts.push(script);
+          if (execute) return Promise.resolve(execute(script));
           return Promise.resolve(script.includes('REFRESH:home') ? refreshResult : true);
         },
         remove() { this.removed = true; },
@@ -70,10 +71,11 @@ function createHarness({ attachResult = true, now = () => 1_000_000, refreshResu
     },
     renderPost: view.renderPost,
     blocksPost: item => item.post.author.handle === 'carol' || item.reason?.by?.handle === 'carol',
-    intents: { openPost: payload => opened.push(payload), loginCompleted: partition => loginCompleted.push(partition) },
+    intents: { openPost: payload => opened.push(payload), loginCompleted: partition => loginCompleted.push(partition), ...intents },
     setTimeoutFn,
     clearTimeoutFn: () => {},
     isAuthenticated,
+    pauseErrorOf,
     now,
     ...(columnFilter ? { columnFilter } : {}),
     ...(refreshResult ? { createRefreshScript: destination => `REFRESH:${destination}` } : {}),
@@ -627,4 +629,222 @@ test('each native Column applies its own filter to the shared reader', async () 
   harness.runtime.rerenderAll();
   assert.doesNotMatch(all.innerHTML, /data-x-id="1800000000000000001"/);
   assert.match(media.innerHTML, /data-x-id="1800000000000000001"/);
+});
+
+test('malformed entries mixed into a response still leave a Column that draws the good posts', async () => {
+  const unreadable = Object.create(null);
+  const author = name => ({ user_results: { result: { rest_id: '5', core: { screen_name: 'erin', name } } } });
+  const entry = (id, { name = 'Erin', ...extra } = {}) => ({
+    entry_id: `tweet-${id}`, sort_index: `19${id}`,
+    content: { __typename: 'TimelineTimelineItem', item_content: { __typename: 'TimelineTweet', tweet_results: { result: {
+      __typename: 'Tweet', rest_id: id, core: author(name), details: { full_text: `body ${id}`, created_at_ms: 1700000000000 },
+    } } } },
+    ...extra,
+  });
+  const response = normalizeTimelineResponse({ data: { home: { home_timeline_urt: { instructions: [{ __typename: 'TimelineAddEntries', entries: [
+    entry('101', { name: 12345 }),
+    entry('102', { name: unreadable }),
+    entry('103', { entry_id: unreadable }),
+    entry('104', { sort_index: unreadable }),
+    { entry_id: unreadable, sort_index: unreadable, content: unreadable },
+    entry('105'),
+  ] }] } } } }, 'HomeLatestTimelineQuery');
+
+  const harness = createHarness();
+  const host = harness.createHost();
+  harness.runtime.mount({ id: 'a', partition: 'persist:x-0', host });
+  await harness.webviews[0].dispatch('dom-ready');
+  harness.emit({ webContentsId: 41, ...response, firstPage: true });
+  for (const id of ['101', '102', '103', '104', '105']) assert.match(host.innerHTML, new RegExp(`data-x-id="${id}"`), id);
+  assert.match(host.innerHTML, /body 105/);
+  assert.match(host.innerHTML, /<span class="p-name" title="erin">erin<\/span>/, 'a broken name falls back to the handle');
+});
+
+// createElementFromHtml が本物と同じように、空の HTML から null を返すカラム
+function createColumnView(window, renderPost) {
+  const children = [];
+  const host = {
+    children,
+    get firstElementChild() { return children[0] || null; },
+    insertBefore(node, reference) {
+      const index = reference ? children.indexOf(reference) : children.length;
+      children.splice(index, 0, node);
+    },
+  };
+  const view = window.SocialDeckXNativeColumnView.createXNativeColumnView({
+    renderPost,
+    createElementFromHtml: html => {
+      if (!html.trim()) return null;
+      const id = /data-x-id="([^"]*)"/.exec(html)?.[1];
+      const node = {
+        html,
+        dataset: id ? { xId: id } : {},
+        hasAttribute: name => html.includes(name),
+        get nextElementSibling() { return children[children.indexOf(node) + 1] || null; },
+        remove() { children.splice(children.indexOf(node), 1); },
+        replaceWith(next) { children[children.indexOf(node)] = next; },
+      };
+      return node;
+    },
+  });
+  const column = { host, rendered: new WeakMap(), signature: null, baseSubtitle: '' };
+  const render = posts => view.render(column, {
+    reader: { status: 'ready', timeline: 'following' }, visible: posts, optionsFor: () => ({ partition: 'persist:x-0' }),
+  });
+  return { host, render, ids: () => children.map(node => node.dataset.xId).filter(Boolean) };
+}
+
+test('posts with a lone surrogate in a mention or hashtag are drawn along with the others', () => {
+  const warnings = [];
+  const window = load({ warnings });
+  const lone = '\uD800';
+  const entry = (id, text, { mentions = [], hashtags = [] } = {}) => ({
+    entry_id: `tweet-${id}`, sort_index: `19${id}`,
+    content: { __typename: 'TimelineTimelineItem', item_content: { __typename: 'TimelineTweet', tweet_results: { result: {
+      __typename: 'Tweet', rest_id: id, core: { user_results: { result: { rest_id: '5', core: { screen_name: 'erin', name: 'Erin' } } } },
+      details: { full_text: text, created_at_ms: 1700000000000, hashtag_entities: hashtags }, mention_entities: mentions,
+    } } } },
+  });
+  const { posts } = normalizeTimelineResponse({ data: { home: { home_timeline_urt: { instructions: [{ __typename: 'TimelineAddEntries', entries: [
+    entry('101', 'first @bob', { mentions: [{ screen_name: 'bob' }] }),
+    entry('102', `mention @${lone} end`, { mentions: [{ screen_name: lone }] }),
+    entry('103', `hashtag #${lone} end`, { hashtags: [{ text: lone }] }),
+    entry('104', 'last'),
+  ] }] } } } }, 'HomeLatestTimelineQuery');
+  const { renderPost, renderSegments } = window.SocialDeckXPostView.createXPostView({});
+  const column = createColumnView(window, renderPost);
+  column.render(posts);
+  assert.deepEqual(column.ids(), ['101', '102', '103', '104']);
+  const html = column.host.children.map(node => node.html);
+  assert.match(html[1], /href="https:\/\/x\.com\/bob"/);
+  assert.ok(html[2].includes(`<div class="p-body">mention @${lone} end</div>`));
+  assert.ok(html[3].includes(`<div class="p-body">hashtag #${lone} end</div>`));
+  assert.deepEqual(warnings, []);
+
+  // 正規化を通らずに届いても、リンクにせずエスケープした文字だけを出す
+  assert.equal(renderSegments([
+    { type: 'mention', handle: lone, text: '@<b>' },
+    { type: 'hashtag', tag: lone, text: '#<b>' },
+  ]), '@&lt;b&gt;#&lt;b&gt;');
+});
+
+test('one post that cannot be drawn is left out without losing the others', () => {
+  const warnings = [];
+  const window = load({ warnings });
+  const broken = new Set(['2']);
+  let draws = 0;
+  const column = createColumnView(window, post => {
+    draws += 1;
+    if (broken.has(post.id)) throw Object.assign(new Error('secret text'), { name: post.errorName || 'URIError' });
+    return `<div data-x-id="${post.id}">${post.text || ''}</div>`;
+  });
+  const posts = ['1', '2', '3'].map(id => ({ id }));
+  column.render(posts);
+  assert.deepEqual(column.ids(), ['1', '3']);
+  assert.ok(column.host.children.at(-1).html.includes('data-x-native-more'));
+  assert.deepEqual(warnings, ['[XTimeline] Skipped a post that could not be drawn: error=URIError']);
+
+  // 描き直しても、同じ投稿を試し直して記録を増やさない
+  column.render([...posts, { id: '4' }]);
+  assert.deepEqual(column.ids(), ['1', '3', '4']);
+  assert.equal(draws, 4);
+  assert.equal(warnings.length, 1);
+
+  // 表示していた投稿が更新で描けなくなったら外し、直れば戻す。記録に投稿の内容は残さない
+  broken.add('3');
+  column.render([posts[0], { id: '2', errorName: '@alice said hello' }, { id: '3' }]);
+  assert.deepEqual(column.ids(), ['1']);
+  assert.deepEqual(warnings.slice(1), [
+    '[XTimeline] Skipped a post that could not be drawn: error=unknown',
+    '[XTimeline] Skipped a post that could not be drawn: error=URIError',
+  ]);
+  broken.clear();
+  column.render([posts[0], { id: '2', text: 'ok' }, { id: '3' }]);
+  assert.deepEqual(column.ids(), ['1', '2', '3']);
+
+  // 1件も描けなくても例外にしない
+  broken.add('9');
+  column.render([{ id: '9' }]);
+  assert.deepEqual(column.ids(), []);
+});
+
+test('memory cleanup leaves the pages of a stopped account alone', async () => {
+  let time = 1_000_000;
+  let paused = null;
+  const harness = createHarness({ now: () => time, pauseErrorOf: partition => (partition === 'persist:x-0' ? paused : null) });
+  for (const [index, partition] of ['persist:x-0', 'persist:x-1'].entries()) {
+    harness.runtime.mount({ id: `c${index}`, partition, host: harness.createHost() });
+    await harness.webviews[index].dispatch('dom-ready');
+    harness.emit({ webContentsId: 41 + index, ...normalizeTimelineResponse(fixture), firstPage: true });
+  }
+  const loads = () => harness.webviews.map(webview => webview.loads.length);
+  assert.deepEqual(loads(), [1, 1]);
+
+  paused = new Error('回数制限で止めています');
+  time += 31 * 60 * 1000;
+  assert.equal(harness.runtime.trim().readersReloaded, 1);
+  assert.deepEqual(loads(), [1, 2], 'only the account that is not stopped reloads');
+
+  // 再開した後の片付けでは、これまでどおり読み込み直す
+  paused = null;
+  assert.equal(harness.runtime.trim().readersReloaded, 1);
+  assert.deepEqual(loads(), [2, 2]);
+});
+
+test('an account stopped while X answers a click is not reloaded', async () => {
+  let time = 1_000_000;
+  let paused = null;
+  const outcomes = [];
+  const harness = createHarness({
+    now: () => time,
+    refreshResult: 'failed',
+    pauseErrorOf: () => paused,
+    execute: script => {
+      paused = new Error('回数制限で止めています');
+      return script.includes('REFRESH:home') ? 'failed' : 'clicked';
+    },
+    intents: { onOutcome: outcome => outcomes.push(outcome) },
+  });
+  const host = harness.createHost();
+  harness.runtime.mount({ id: 'a', partition: 'persist:x-0', host });
+  const [reader] = harness.webviews;
+  await reader.dispatch('dom-ready');
+  // おすすめの1ページ目。並び順の確認などのスクリプトは動かない
+  harness.emit({ webContentsId: 41, ...normalizeTimelineResponse(fixture, 'HomeTimeline') });
+  await new Promise(resolve => setImmediate(resolve));
+  paused = null;
+  time += 10 * 60 * 1000;
+  assert.equal((await harness.runtime.refresh('a')).detail, 'paused');
+  assert.deepEqual(reader.loads, ['https://x.com/home']);
+
+  paused = null;
+  assert.equal(await harness.runtime.switchTimeline('persist:x-0', 'following'), false);
+  assert.deepEqual(outcomes.map(outcome => outcome.error.message), ['回数制限で止めています']);
+  assert.deepEqual(reader.loads, ['https://x.com/home']);
+});
+
+test('signing in again while the account is stopped loads X only after it resumes', async () => {
+  let time = 1_000_000;
+  let paused = null;
+  const harness = createHarness({ now: () => time, pauseErrorOf: () => paused });
+  const host = harness.createHost();
+  host.appendChild = () => {};
+  host.classList = { add() {}, remove() {} };
+  harness.runtime.mount({ id: 'a', partition: 'persist:x-0', host });
+  const [reader] = harness.webviews;
+  await reader.dispatch('dom-ready');
+  const before = reader.loads.length;
+  paused = new Error('回数制限で止めています');
+  await reader.dispatch('did-navigate', { url: 'https://x.com/i/flow/login' });
+  const openButton = { closest: selector => (selector === '[data-x-native-open-login]' ? {} : null) };
+  await host.dispatch('click', { target: openButton, preventDefault() {}, stopPropagation() {} });
+  await harness.webviews[1].dispatch('did-navigate', { url: 'https://x.com/home' });
+  assert.equal(reader.loads.length, before);
+  assert.match(host.innerHTML, /回数制限で止めています/);
+
+  paused = null;
+  time += 15 * 60 * 1000;
+  harness.runtime.refresh('a');
+  assert.equal(reader.loads.length, before + 1);
+  assert.match(host.innerHTML, /読み込み中/);
 });

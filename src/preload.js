@@ -4,6 +4,22 @@ function isXPartition(partition) {
   return typeof partition === 'string' && /^persist:x(?:-\d+)?$/.test(partition);
 }
 
+// Main が送る停止状態（src/main/x-account-pause.js）のうち、形の正しいものだけを渡す
+function xPauseEntries(value) {
+  const entries = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return entries;
+  Object.entries(value).forEach(([partition, entry]) => {
+    if (!isXPartition(partition) || !['locked', 'rate-limit', 'post-limit'].includes(entry?.reason)) return;
+    entries[partition] = {
+      reason: entry.reason,
+      at: Number.isFinite(entry.at) ? entry.at : 0,
+      operation: /^[A-Za-z]{1,64}$/.test(entry.operation || '') ? entry.operation : null,
+      until: Number.isFinite(entry.until) ? entry.until : null,
+    };
+  });
+  return entries;
+}
+
 function toFiniteNumber(value, fallback = 0) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
@@ -113,17 +129,33 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('x-timeline-captured', listener);
     return () => ipcRenderer.removeListener('x-timeline-captured', listener);
   },
-  // X がアカウントの制限・本人確認を求めた（そのアカウントの X の自動操作を止める）
-  onXAccountRestricted: fn => {
+  // X の自動化機能への同意と、X が制限・本人確認を求めたアカウントの停止状態。Main が持ち、全ウィンドウで共有する
+  reportXAutomation: enabled => ipcRenderer.invoke('report-x-automation', enabled === true),
+  onXAutomationChanged: fn => {
+    if (typeof fn !== 'function') return () => {};
+    const listener = (_, payload) => fn({ enabled: payload?.enabled === true });
+    ipcRenderer.on('x-automation-changed', listener);
+    return () => ipcRenderer.removeListener('x-automation-changed', listener);
+  },
+  // 起動時に同期で受け取る。legacy: v2.6.3 までの localStorage の記録（Main が引き継ぐ）
+  loadXAccountPause: legacy => xPauseEntries(ipcRenderer.sendSync('load-x-account-pause',
+    typeof legacy === 'string' ? legacy : null)),
+  pauseXAccount: (partition, reason, operation = null) => (isXPartition(partition)
+    ? ipcRenderer.invoke('pause-x-account', partition, String(reason || ''), typeof operation === 'string' ? operation : null)
+    : Promise.resolve(false)),
+  resumeXAccount: partition => (isXPartition(partition)
+    ? ipcRenderer.invoke('resume-x-account', partition)
+    : Promise.resolve(false)),
+  onXAccountPauseChanged: fn => {
     if (typeof fn !== 'function') return () => {};
     const listener = (_, payload) => {
-      if (isXPartition(payload?.partition) && ['locked', 'rate-limit'].includes(payload?.reason)) {
-        const operation = /^[A-Za-z]{1,64}$/.test(payload.operation || '') ? payload.operation : null;
-        fn({ partition: payload.partition, reason: payload.reason, operation });
-      }
+      const change = isXPartition(payload?.change?.partition) && ['paused', 'resumed'].includes(payload.change.kind)
+        ? { kind: payload.change.kind, partition: payload.change.partition }
+        : null;
+      fn({ entries: xPauseEntries(payload?.entries), change });
     };
-    ipcRenderer.on('x-account-restricted', listener);
-    return () => ipcRenderer.removeListener('x-account-restricted', listener);
+    ipcRenderer.on('x-account-pause-changed', listener);
+    return () => ipcRenderer.removeListener('x-account-pause-changed', listener);
   },
 
   // メモリクリア
@@ -133,14 +165,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // ユーザーが選択したFileだけをローカルパスへ解決
   getPathForFile: file => webUtils.getPathForFile(file),
 
-  // 動画トリミング（メインプロセスのffmpegで実行）
-  trimVideo: (filePath, startSec, endSec, durationSec) =>
+  // 利用者が選んだ動画を、トリム・添付に使えるよう Main に登録する。画面からはパスではなく File だけを受け取り、
+  // 選択された File からしかパスを求めない。{ status, token | message } を返し、パスの分からない File なら null
+  registerVideoFile: async file => {
+    const filePath = webUtils.getPathForFile(file);
+    return filePath ? ipcRenderer.invoke('register-video-file', filePath) : null;
+  },
+
+  // 動画トリミング（メインプロセスのffmpegで実行）。fileToken: registerVideoFile のトークン
+  // 一時ファイルの { path, token } を返す
+  trimVideo: (fileToken, startSec, endSec, durationSec) =>
     ipcRenderer.invoke('trim-video', {
-      filePath,
+      token: String(fileToken || ''),
       startSec: toFiniteNumber(startSec),
       endSec: toFiniteNumber(endSec),
       durationSec: toFiniteNumber(durationSec),
     }),
+
+  // X の投稿欄へ動画を添付する（中身は画面を通さない）。fileToken は registerVideoFile・trimVideo のトークン、
+  // submissionToken は投稿欄に付けた目印
+  attachXVideoFile: (webContentsId, fileToken, submissionToken) =>
+    ipcRenderer.invoke('x-attach-video-file', toFiniteNumber(webContentsId, -1), String(fileToken || ''), String(submissionToken || '')),
 
   // 一時ファイル削除
   deleteTempFile: (filePath) => ipcRenderer.invoke('delete-temp-file', filePath),

@@ -77,10 +77,200 @@ test('X submission waits for composer attachments and ignores media in the timel
     if (element.dataset.ready === 'true') resolve();
     else element.addEventListener('dom-ready', resolve, { once: true });
   }));
-  await view.evaluate((element, script) => element.executeJavaScript(script), createSubmissionScript({
-    text: 'hello', images: [photo, photo], timeoutMs: 5000,
+  const run = script => view.evaluate((element, source) => element.executeJavaScript(source), script);
+  const submissionToken = 'e2e-submission-token';
+  await run(`document.querySelector('[data-testid="tweetTextarea_0"]').setAttribute('data-sd-compose-token', '${submissionToken}')`);
+  const submit = (stage, options) => run(createSubmissionScript({
+    text: 'hello', media: 'images', stage, submissionToken, timeoutMs: 5000, ...options,
   }));
-  assert.deepEqual(await view.evaluate(element => element.executeJavaScript('window.submissions')), [{ count: 2, busy: false }]);
+  await submit('prepare-file', { images: [photo, photo] });
+  assert.equal(await submit('wait-file', { imageCount: 2 }), 'ready');
+  assert.deepEqual(await run('window.submissions'), [], 'waiting never submits');
+  await submit('submit-file', { imageCount: 2 });
+  assert.deepEqual(await run('window.submissions'), [{ count: 2, busy: false }]);
+});
+
+// 動画か画像を受け取るとプレビューとアップロード中の表示を出し、投稿すると空に戻る、X の投稿欄の代わり
+const X_VIDEO_COMPOSER_HTML = `<!doctype html><html><body>
+  <div role="dialog">
+    <div contenteditable="true" data-testid="tweetTextarea_0"></div>
+    <div data-testid="toolBar"><input type="file" data-testid="fileInput" accept="image/png,video/mp4" multiple></div>
+    <div data-testid="attachments-host"></div>
+    <button data-testid="tweetButton">Post</button>
+  </div>
+  <script>
+    window.posts = [];
+    let file = null;
+    const box = document.querySelector('[contenteditable]');
+    const host = document.querySelector('[data-testid="attachments-host"]');
+    box.addEventListener('paste', event => { box.textContent = event.clipboardData.getData('text/plain'); });
+    document.querySelector('input').addEventListener('change', event => {
+      file = event.target.files[0];
+      const preview = file.type.startsWith('image/') ? '<div data-testid="tweetPhoto"></div>' : '<div data-testid="tweetPhoto"><div data-testid="videoPlayer"><video></video></div></div>';
+      host.innerHTML = '<div data-testid="attachments">' + preview + '<div role="progressbar"></div></div>';
+      window.finishUpload = () => host.querySelector('[role="progressbar"]').remove();
+      if (!window.holdUpload) setTimeout(window.finishUpload, 300);
+    });
+    document.querySelector('button').addEventListener('click', async () => {
+      const text = box.textContent;
+      const uploading = Boolean(host.querySelector('[role="progressbar"]'));
+      const tail = await file.slice(-4).text();
+      window.posts.push({ text, uploading, name: file.name, type: file.type, size: file.size, tail });
+      box.textContent = '';
+      box.removeAttribute('data-sd-compose-submit');
+      host.innerHTML = '';
+    });
+  </script>
+</body></html>`;
+
+test('a large video reaches the X composer by its path, from visible and tapped pages', { timeout: 60000 }, async t => {
+  const { electronApp, page, userDataDir } = await launchApp(t, { ...X_FIXTURES, pageHtml: X_VIDEO_COMPOSER_HTML });
+  const size = 300 * 1024 * 1024;
+  const videoPath = path.join(userDataDir, 'large.mp4');
+  const handle = fs.openSync(videoPath, 'w');
+  fs.writeSync(handle, 'tail', size - 4);
+  fs.closeSync(handle);
+  const isDebugged = webview => webview.evaluate(element => element.getWebContentsId())
+    .then(id => electronApp.evaluate(({ webContents }, target) => webContents.fromId(target).debugger.isAttached(), id));
+
+  const column = await addXHomeColumn(page);
+  const visible = column.locator('webview');
+  await visible.evaluate(element => new Promise(resolve => {
+    if (element.dataset.ready === 'true') resolve();
+    else element.addEventListener('dom-ready', resolve, { once: true });
+  }));
+
+  const posts = webview => webview.evaluate(element => element.executeJavaScript('window.posts'));
+  await page.locator('#sb-post-x').click();
+  await page.locator('#x-cta').fill('大きな動画');
+  await page.locator('#x-img-file').setInputFiles(videoPath);
+  await page.locator('#x-video-wrap').waitFor({ state: 'visible' });
+  await page.locator('#x-sndb').click();
+  await page.locator('#xPostMod.on').waitFor({ state: 'detached', timeout: 30000 });
+  assert.deepEqual(await posts(visible), [
+    { text: '大きな動画', uploading: false, name: 'large.mp4', type: 'video/mp4', size, tail: 'tail' },
+  ]);
+  assert.equal(await isDebugged(visible), false, 'the temporary debugger is released');
+
+  // 非表示ページでは、タイムラインの取得に使っている接続を借りて、そのまま残す
+  await page.locator('button[data-action="open-add-column"]:visible').first().click();
+  await page.locator('#addMod [data-action="add-column"][data-definition-id="x-home-native"][data-account-index="0"]').click();
+  const reader = page.locator('webview[id^="x-home-reader-"]').first();
+  await reader.waitFor({ state: 'attached' });
+  await expectWebviewUrl(page, 'webview[id^="x-home-reader-"]', 'https://x.com/home');
+  assert.equal(await isDebugged(reader), true);
+  const submission = 'e2e-submission-token';
+  const marked = `(async () => {
+    while (!document.querySelector('input')) await new Promise(resolve => setTimeout(resolve, 50));
+    document.querySelector('[data-testid="tweetTextarea_0"]').setAttribute('data-sd-compose-token', '${submission}');
+    document.querySelector('input').setAttribute('data-sd-file-input-token', '${submission}');
+  })()`;
+  await reader.evaluate((element, script) => element.executeJavaScript(script), marked);
+  const attach = (webview, file) => webview.evaluate((element, { file, submission }) =>
+    window.electronAPI.attachXVideoFile(element.getWebContentsId(), file, submission), { file, submission });
+  // 利用者がファイルを選んだことにして、その File を Main に登録する
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML('beforeend', '<input type="file" id="e2e-file">');
+  });
+  const register = async filePath => {
+    await page.locator('#e2e-file').setInputFiles(filePath);
+    return page.evaluate(() => window.electronAPI.registerVideoFile(document.getElementById('e2e-file').files[0]));
+  };
+  const registered = await register(videoPath);
+  assert.equal(registered.status, 'registered');
+  assert.deepEqual(await attach(reader, registered.token), { status: 'attached', size });
+  assert.equal(await reader.evaluate(element => element.executeJavaScript('document.querySelector("input").files[0].size')), size);
+  assert.equal(await isDebugged(reader), true, 'the timeline capture stays attached');
+
+  // 動画以外のファイルは、X のページへ渡さない
+  const secret = path.join(userDataDir, 'secret.txt');
+  fs.writeFileSync(secret, 'secret');
+  assert.equal((await register(secret)).status, 'failed');
+  // 画面が書いたパスは、動画のものでも受け付けない。画面が自分で作った File にはパスがない
+  for (const file of [secret, videoPath]) assert.match((await attach(reader, file)).message, /選び直して/);
+  await assert.rejects(page.evaluate(file => window.electronAPI.trimVideo(file, 0, 1, 2), videoPath), /選び直して/);
+  assert.equal(await page.evaluate(() => window.electronAPI.registerVideoFile(new File(['x'], 'made.mp4'))), null);
+  // 止めているアカウントには、登録した動画でも添付しない
+  await page.evaluate(() => window.electronAPI.pauseXAccount('persist:x-0', 'rate-limit'));
+  assert.match((await attach(reader, registered.token)).message, /操作を止めている/);
+  assert.equal(await reader.evaluate(element => element.executeJavaScript('document.querySelector("input").files[0].name')), 'large.mp4');
+});
+
+test('a video is not posted when the account is stopped or its text changes during the upload', { timeout: 60000 }, async t => {
+  const { page, userDataDir } = await launchApp(t, { ...X_FIXTURES, pageHtml: X_VIDEO_COMPOSER_HTML });
+  const videoPath = path.join(userDataDir, 'clip.mp4');
+  fs.writeFileSync(videoPath, 'video');
+  const webview = (await addXHomeColumn(page)).locator('webview');
+  await webview.evaluate(element => new Promise(resolve => {
+    if (element.dataset.ready === 'true') resolve();
+    else element.addEventListener('dom-ready', resolve, { once: true });
+  }));
+  const run = script => webview.evaluate((element, source) => element.executeJavaScript(source), script);
+  const uploading = () => run(`(async () => {
+    while (!document.querySelector('[role="progressbar"]')) await new Promise(resolve => setTimeout(resolve, 20));
+  })()`);
+  const retry = page.locator('#x-sndb');
+
+  await run('window.holdUpload = true; 0');
+  await page.locator('#sb-post-x').click();
+  await page.locator('#x-cta').fill('止める投稿');
+  await page.locator('#x-img-file').setInputFiles(videoPath);
+  await page.locator('#x-video-wrap').waitFor({ state: 'visible' });
+  await retry.click();
+  await uploading();
+  await page.evaluate(() => window.electronAPI.pauseXAccount('persist:x-0', 'rate-limit'));
+  await run('window.finishUpload()');
+  await page.locator('#x-sndb:not([disabled])', { hasText: '再試行' }).waitFor();
+  assert.deepEqual(await run('window.posts'), []);
+  assert.equal(await run('document.querySelectorAll("[data-sd-compose-token],[data-sd-file-input-token]").length'), 0);
+
+  // 再開しても、アップロードを待つ間に本文が書き換えられたら送らない
+  await run('document.querySelector(\'[data-testid="attachments-host"]\').innerHTML = ""; document.querySelector("[contenteditable]").textContent = ""; 0');
+  await page.evaluate(() => window.electronAPI.resumeXAccount('persist:x-0'));
+  await retry.click();
+  await uploading();
+  await run('document.querySelector("[contenteditable]").textContent = "書き換えた本文"; window.finishUpload()');
+  await page.locator('#x-sndb:not([disabled])', { hasText: '再試行' }).waitFor();
+  assert.deepEqual(await run('window.posts'), []);
+
+  // 何もなければ、そのまま1回だけ投稿する
+  await run('window.holdUpload = false; document.querySelector(\'[data-testid="attachments-host"]\').innerHTML = ""; document.querySelector("[contenteditable]").textContent = ""; 0');
+  await retry.click();
+  await page.locator('#xPostMod.on').waitFor({ state: 'detached', timeout: 30000 });
+  assert.deepEqual((await run('window.posts')).map(post => [post.text, post.uploading]), [['止める投稿', false]]);
+});
+
+test('an image is not posted when the account is stopped during the upload', { timeout: 60000 }, async t => {
+  const { page, userDataDir } = await launchApp(t, { ...X_FIXTURES, pageHtml: X_VIDEO_COMPOSER_HTML });
+  const imagePath = path.join(userDataDir, 'photo.png');
+  fs.writeFileSync(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+  const webview = (await addXHomeColumn(page)).locator('webview');
+  await webview.evaluate(element => new Promise(resolve => {
+    if (element.dataset.ready === 'true') resolve();
+    else element.addEventListener('dom-ready', resolve, { once: true });
+  }));
+  const run = script => webview.evaluate((element, source) => element.executeJavaScript(source), script);
+
+  await run('window.holdUpload = true; 0');
+  await page.locator('#sb-post-x').click();
+  await page.locator('#x-cta').fill('止める画像');
+  await page.locator('#x-img-file').setInputFiles(imagePath);
+  await page.locator('#x-sndb:not([disabled])').click();
+  await run(`(async () => {
+    while (!document.querySelector('[role="progressbar"]')) await new Promise(resolve => setTimeout(resolve, 20));
+  })()`);
+  await page.evaluate(() => window.electronAPI.pauseXAccount('persist:x-0', 'rate-limit'));
+  await run('window.finishUpload()');
+  await page.locator('#x-sndb:not([disabled])', { hasText: '再試行' }).waitFor();
+  assert.deepEqual(await run('window.posts'), []);
+  assert.equal(await run('document.querySelectorAll("[data-sd-compose-token],[data-sd-file-input-token]").length'), 0);
+
+  // 再開すれば、そのまま1回だけ投稿する
+  await run('window.holdUpload = false; document.querySelector(\'[data-testid="attachments-host"]\').innerHTML = ""; document.querySelector("[contenteditable]").textContent = ""; 0');
+  await page.evaluate(() => window.electronAPI.resumeXAccount('persist:x-0'));
+  await page.locator('#x-sndb').click();
+  await page.locator('#xPostMod.on').waitFor({ state: 'detached', timeout: 30000 });
+  assert.deepEqual((await run('window.posts')).map(post => [post.text, post.uploading, post.type]), [['止める画像', false, 'image/png']]);
 });
 
 test('conversation filter combines replies mentions and quotes and survives restart', { timeout: 20000 }, async t => {
@@ -414,7 +604,7 @@ async function launchApp(t, fixtures) {
       originalWarn(...args);
     };
   });
-  return { electronApp, page };
+  return { electronApp, page, userDataDir };
 }
 
 async function expectWebviewUrl(page, selector, expectedUrl) {
@@ -1056,7 +1246,7 @@ test('X automation stays off until the user agrees, and turns on after agreeing'
 });
 
 test('a rate limit on the timeline pauses SocialDeck for that account but keeps the column', { timeout: 60000 }, async t => {
-  const { page } = await launchApp(t, {
+  const { page, userDataDir } = await launchApp(t, {
     ...COMPOSE_FIXTURES,
     rateLimitOperations: ['DataSaverMode', 'HomeTimeline'],
     // X's page asks for a helper operation first, then the timeline
@@ -1074,7 +1264,8 @@ test('a rate limit on the timeline pauses SocialDeck for that account but keeps 
     });
   });
   await page.locator('#toast', { hasText: 'HomeTimeline で回数制限' }).waitFor({ timeout: 20000 });
-  const saved = JSON.parse(await page.evaluate(() => localStorage.getItem('socialdeck_x_paused')));
+  // Main keeps the record so every window shares it
+  const saved = JSON.parse(fs.readFileSync(path.join(userDataDir, 'x-account-pause.json'), 'utf8'));
   assert.equal(saved['persist:x-0'].operation, 'HomeTimeline', 'the helper operation did not pause the account');
   assert.ok(saved['persist:x-0'].until > saved['persist:x-0'].at);
 
@@ -1122,6 +1313,70 @@ test('an X lock page stops that account until the user resumes it', { timeout: 6
   await page.locator('#app').waitFor({ state: 'visible' });
   await page.locator('#x-home-readers webview').first().waitFor({ state: 'attached', timeout: 20000 });
   assert.doesNotMatch(await page.locator('#feed-xn-lock').textContent(), /止めています/);
+});
+
+// X のページの「新着ポストを表示」ボタン。押されると body に印を付ける
+const NEW_POSTS_PAGE_HTML = `<!doctype html><html><body>Page __PATH__
+  <button data-testid="pill-newTweetsButton" onclick="document.body.dataset.clicked = 'yes'">Show 3 posts</button>
+</body></html>`;
+
+async function newPostsButtonClicked(column) {
+  const webview = column.locator('webview');
+  await webview.waitFor({ state: 'attached' });
+  for (let attempt = 0; attempt < 100 && await webview.getAttribute('data-ready') !== 'true'; attempt += 1) {
+    await column.page().waitForTimeout(100);
+  }
+  return webview.evaluate(element => element.executeJavaScript('document.body.dataset.clicked || ""'));
+}
+
+test('an X column presses the new-posts button only when X automation is agreed to', { timeout: 60000 }, async t => {
+  const declined = await launchApp(t, { ...COMPOSE_FIXTURES, xAutomation: 'disabled', pageHtml: NEW_POSTS_PAGE_HTML });
+  await declined.page.locator('#app').waitFor({ state: 'visible' });
+  const declinedColumn = await addXHomeColumn(declined.page);
+  await newPostsButtonClicked(declinedColumn);
+  await declined.page.waitForTimeout(1500);
+  assert.equal(await newPostsButtonClicked(declinedColumn), '', 'not pressed after choosing not to use X automation');
+  await declined.electronApp.close();
+
+  const agreed = await launchApp(t, { ...COMPOSE_FIXTURES, pageHtml: NEW_POSTS_PAGE_HTML });
+  await agreed.page.locator('#app').waitFor({ state: 'visible' });
+  const agreedColumn = await addXHomeColumn(agreed.page);
+  for (let attempt = 0; attempt < 50 && await newPostsButtonClicked(agreedColumn) !== 'yes'; attempt += 1) {
+    await agreed.page.waitForTimeout(200);
+  }
+  assert.equal(await newPostsButtonClicked(agreedColumn), 'yes');
+});
+
+test('an account stopped in the main window is stopped in an open widget too, and resumes in both', { timeout: 60000 }, async t => {
+  const { electronApp, page } = await launchApp(t, { ...COMPOSE_FIXTURES, simulateXLock: true });
+  await page.locator('#app').waitFor({ state: 'visible' });
+  const widgetOpened = electronApp.waitForEvent('window');
+  await page.evaluate(() => window.electronAPI.openWidget());
+  const widget = await widgetOpened;
+  await widget.locator('script[src="renderer.js"]').waitFor({ state: 'attached', timeout: 10000 });
+  const widgetStopped = () => widget.evaluate(async () => (await import('./renderer.js')).xAccountPause.isStopped('persist:x-0'));
+  assert.equal(await widgetStopped(), false);
+
+  await page.evaluate(async () => {
+    const { columnLifecycle, state } = await import('./renderer.js');
+    columnLifecycle.create({
+      networkId: 'x', definitionId: 'x-home-native', id: 'xn-widget-lock',
+      account: { ...state.xs[0], index: 0, partition: 'persist:x-0' },
+    });
+  });
+  await page.locator('#feed-xn-widget-lock [data-action="resume-x-account"]').waitFor({ timeout: 20000 });
+  for (let attempt = 0; attempt < 25 && !await widgetStopped(); attempt += 1) await widget.waitForTimeout(200);
+  assert.equal(await widgetStopped(), true, 'the widget learns the stop from Main');
+
+  // Resuming from the widget also reloads the main window, which reopens the hidden X page
+  await electronApp.evaluate(() => { global.__e2eXLock = false; });
+  await Promise.all([
+    page.waitForEvent('load'),
+    widget.evaluate(() => window.electronAPI.resumeXAccount('persist:x-0')),
+  ]);
+  await page.locator('#app').waitFor({ state: 'visible' });
+  await page.locator('#x-home-readers webview').first().waitFor({ state: 'attached', timeout: 20000 });
+  assert.doesNotMatch(await page.locator('#feed-xn-widget-lock').textContent(), /止めています/);
 });
 
 test('polish journey restores drafts, previews density and opens column actions', async t => {
@@ -1814,4 +2069,125 @@ test('a native X list Column is added from its URL, draws the list X fetched and
   await page.locator('#app').waitFor({ state: 'visible' });
   await page.locator('.col[data-definition-id="x-list-native"] [data-x-id="1800000000000000003"]')
     .waitFor({ state: 'attached', timeout: 15000 });
+});
+
+test('a long native Home Column draws only nearby posts, sleeps on memory cleanup, and wakes up to post a video', { timeout: 90000 }, async t => {
+  const timeline = structuredClone(require('../tests/fixtures/x-home-timeline.json'));
+  const [instruction] = timeline.data.home.home_timeline_urt.instructions;
+  const [template] = instruction.entries;
+  const idOf = index => String(1800000000000009999n - BigInt(index));
+  instruction.entries = Array.from({ length: 40 }, (_, index) => {
+    const entry = structuredClone(template);
+    Object.assign(entry, { entryId: `tweet-${idOf(index)}`, sortIndex: idOf(index) });
+    entry.content.itemContent.tweet_results.result.rest_id = idOf(index);
+    return entry;
+  });
+  // X のホームと同じように、開いたときと下へ送ったときにタイムラインを読み、投稿欄を出す
+  const pageHtml = X_VIDEO_COMPOSER_HTML.replace('<html><body>', '<html><body style="min-height:3000px">').replace('window.posts = [];', `window.posts = [];
+    const load = variables => fetch('/i/api/graphql/q/HomeLatestTimeline?variables=' + encodeURIComponent(JSON.stringify(variables)));
+    if (location.pathname === '/home') {
+      load({ count: 40 });
+      addEventListener('scroll', () => {
+        if (scrollY + innerHeight < document.documentElement.scrollHeight - 100) return;
+        document.body.style.minHeight = document.body.offsetHeight + 3000 + 'px';
+        load({ count: 40, cursor: 'next' });
+      });
+    }`);
+  const { page, userDataDir } = await launchApp(t, { ...X_FIXTURES, pageHtml, graphql: { HomeLatestTimeline: timeline } });
+  await page.locator('button[data-action="open-add-column"]:visible').first().click();
+  await page.locator('#addMod [data-action="add-column"][data-definition-id="x-home-native"][data-account-index="0"]').click();
+  const feed = page.locator('.col[data-definition-id="x-home-native"] .x-native-feed');
+  const first = feed.locator(`[data-x-id="${idOf(0)}"]`);
+  await first.waitFor({ state: 'attached', timeout: 15000 });
+  const rows = () => feed.evaluate(element => ({
+    drawn: element.querySelectorAll('[data-x-id]').length, slots: element.querySelectorAll('[data-slot-id]').length,
+  }));
+  const initial = await rows();
+  assert.equal(initial.drawn + initial.slots, 40);
+  assert.ok(initial.slots > 15, JSON.stringify(initial));
+
+  // 下まで送ると、そこの投稿が描かれ、離れた先頭の投稿は空きに戻る。戻せば、また描かれる
+  await feed.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await feed.locator(`[data-x-id="${idOf(39)}"]`).waitFor({ state: 'attached' });
+  await feed.locator(`[data-slot-id="${idOf(0)}"]`).waitFor({ state: 'attached' });
+  await feed.evaluate(element => { element.scrollTop = 0; });
+  await first.waitFor({ state: 'attached' });
+
+  // J キーの移動は、まだ描いていない投稿でも止まらない
+  await first.focus();
+  for (let index = 1; index < 40; index += 1) {
+    await page.keyboard.press('j');
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.xId), idOf(index), `J key ${index}`);
+  }
+
+  // メモリ整理で画面外のページを閉じても、投稿は残る
+  const readers = page.locator('#x-home-readers webview');
+  const notificationReaders = page.locator('#notif-center-x-readers webview[partition="persist:x-0"]');
+  const cleanup = async () => {
+    await page.locator('[data-action="open-settings"]').click();
+    await page.locator('[data-action="open-memory-settings"]').click();
+    for (let attempt = 0; attempt < 20 && (await readers.count() || await notificationReaders.count()); attempt += 1) {
+      await page.locator('[data-action="clear-memory-now"]:not([disabled])').click();
+      await page.waitForTimeout(500);
+    }
+    assert.deepEqual([await readers.count(), await notificationReaders.count()], [0, 0]);
+  };
+  await cleanup();
+  const asleep = await rows();
+  assert.equal(asleep.drawn + asleep.slots, 40);
+  await page.reload();
+  await page.locator('#app').waitFor({ state: 'visible' });
+  await first.waitFor({ state: 'attached', timeout: 15000 });
+  await cleanup();
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => document.querySelectorAll('.ov.on').forEach(element => element.classList.remove('on')));
+
+  // 閉じたページを開き直して、動画を1回だけ投稿する
+  const videoPath = path.join(userDataDir, 'clip.mp4');
+  fs.writeFileSync(videoPath, 'video-tail');
+  await openCompose(page, 'x');
+  await page.locator('#x-cta').fill('スリープからの投稿');
+  await page.locator('#x-img-file').setInputFiles(videoPath);
+  await page.locator('#x-video-wrap').waitFor({ state: 'visible' });
+  await page.locator('#x-sndb').click();
+  await page.locator('#xPostMod.on').waitFor({ state: 'detached', timeout: 30000 });
+  assert.equal(await readers.count(), 1);
+  assert.deepEqual(await readers.first().evaluate(element => element.executeJavaScript('window.posts')), [
+    { text: 'スリープからの投稿', uploading: false, name: 'clip.mp4', type: 'video/mp4', size: 10, tail: 'tail' },
+  ]);
+});
+
+test('logging out of X closes the notification page before the session is cleared', { timeout: 40000 }, async t => {
+  const { electronApp, page } = await launchApp(t, {
+    ...X_FIXTURES,
+    notificationsGraphql: notificationGraphql([{
+      itemType: 'TimelineNotification', id: 'n1', notification_icon: 'heart_icon', timestamp_ms: '1790000000001',
+      rich_message: { text: 'Bob n1 liked your post' }, template: { target_objects: [], from_users: [] },
+    }]),
+  });
+  await page.locator('button[data-action="open-add-column"]:visible').first().click();
+  await page.locator('#addMod [data-action="add-column"][data-definition-id="x-notif-native"][data-account-index="0"]').click();
+  await page.locator('.col[data-definition-id="x-notif-native"] [data-x-notif-id="n1"]').waitFor({ state: 'attached', timeout: 15000 });
+  const reader = page.locator('#notif-center-x-readers webview[partition="persist:x-0"]');
+  await reader.first().evaluate(webview => { webview.dataset.e2eOld = 'true'; });
+
+  // ログイン情報を消している途中で止める
+  await electronApp.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('clear-x-session');
+    ipcMain.handle('clear-x-session', () => new Promise(resolve => { global.__e2eFinishClear = () => resolve(true); }));
+  });
+  await page.evaluate(async () => {
+    window.confirm = () => true;
+    const { accountSessionRuntime } = await import('./renderer.js');
+    window.__logout = accountSessionRuntime.logout('x', 0).then(outcome => outcome.status);
+  });
+  for (let attempt = 0; attempt < 50 && !await electronApp.evaluate(() => Boolean(global.__e2eFinishClear)); attempt += 1) {
+    await page.waitForTimeout(100);
+  }
+  assert.equal(await page.locator('webview[data-e2e-old]').count(), 0, 'the old notification page is already closed');
+  assert.equal(await page.locator('[data-x-notif-id="n1"]').count(), 0);
+
+  await electronApp.evaluate(() => global.__e2eFinishClear());
+  assert.equal(await page.evaluate(() => window.__logout), 'logged-out');
+  assert.equal(await reader.count(), 0);
 });

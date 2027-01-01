@@ -125,6 +125,12 @@ test('hidden pages block X media but never X scripts or API calls', async () => 
   assert.equal(blocked('https://abs.twimg.com/responsive-web/client-web/main.js'), false);
   assert.equal(blocked('https://x.com/i/api/graphql/q/HomeTimeline'), false);
   assert.equal(blocked('https://upload.x.com/i/media/upload.json'), false);
+  // 画面外では見えない Web フォントも止める。スクリプト・API・添付の送信は止めない
+  for (const font of ['https://abs.twimg.com/fonts/chirp-regular-web.woff2', 'https://abs.twimg.com/fonts/v1/chirp-bold-web.woff',
+    'https://abs.twimg.com/responsive-web/client-web/chirp-extended-heavy-web.ebb34e4a.woff2']) assert.equal(blocked(font), true, font);
+  for (const needed of ['https://abs.twimg.com/responsive-web/client-web/vendor.1a2b3c4a.js', 'https://abs.twimg.com/responsive-web/client-web/bundle.Compose.js',
+    'https://x.com/home', 'https://api.x.com/graphql/q/HomeLatestTimelineQuery', 'https://x.com/i/api/graphql/q/CreateTweet',
+    'https://upload.x.com/i/media/upload2.json?command=APPEND', 'https://upload.twitter.com/i/media/upload.json']) assert.equal(blocked(needed), false, needed);
 
   // Capturing still works when media blocking is unavailable.
   const contents = createContents();
@@ -153,4 +159,164 @@ test('media blocking can be lifted for a post with attachments and restored', as
   assert.equal(await tap.setMediaBlocked(9, true), true);
   assert.deepEqual(sent, [HIDDEN_PAGE_BLOCKED_URLS.length, 0, HIDDEN_PAGE_BLOCKED_URLS.length]);
   assert.equal(await tap.setMediaBlocked(10, false), false, 'unknown pages are ignored');
+});
+
+const HOME = 'https://api.x.com/graphql/q/HomeLatestTimelineQuery';
+const homeBody = () => ({ body: JSON.stringify(fixture), base64Encoded: false });
+const missing = () => { throw new Error('No resource with given identifier found'); };
+
+// attach 済みの tap と、CDP のイベントを送る emit、受け取ったもの・警告・本文の読み取りの記録
+async function startTap(readBody = homeBody) {
+  const contents = createContents();
+  const captured = [];
+  const warnings = [];
+  const reads = [];
+  const enabled = [];
+  contents.debugger.sendCommand = async (method, params) => {
+    if (method === 'Network.enable') enabled.push(params);
+    if (method !== 'Network.getResponseBody') return {};
+    reads.push(params.requestId);
+    return readBody(params.requestId, contents);
+  };
+  const tap = createXTimelineTap({ resolveContents: () => contents, logger: { warn: (...args) => warnings.push(args.join(' ')) } });
+  await tap.attach(1, timeline => captured.push(timeline));
+  const emit = (method, params) => contents.debugger.emit('message', {}, `Network.${method}`, params);
+  return { captured, contents, emit, enabled, reads, tap, warnings };
+}
+
+test('reads the new Query operations and reports them under their usual name', async () => {
+  const { captured, emit } = await startTap();
+  emit('requestWillBeSent', { requestId: '1', request: { url: HOME, method: 'POST', postData: '{"variables":{"count":20}}' } });
+  emit('responseReceived', { requestId: '1', response: { url: HOME, status: 200 } });
+  emit('loadingFinished', { requestId: '1' });
+  await flush();
+  assert.deepEqual(captured.map(item => [item.operation, item.timeline, item.firstPage]), [['HomeLatestTimeline', 'following', true]]);
+});
+
+test('does not read the body of a CORS preflight, which never has one', async () => {
+  const { captured, emit, reads, warnings } = await startTap(id => (id === 'preflight' ? missing() : homeBody()));
+  for (const [requestId, type, method] of [['preflight', 'Preflight', 'OPTIONS'], ['fetch', 'Fetch', 'GET']]) {
+    emit('requestWillBeSent', { requestId, type, request: { url: HOME, method } });
+    emit('responseReceived', { requestId, type, response: { url: HOME, status: 200 } });
+    emit('loadingFinished', { requestId, encodedDataLength: type === 'Preflight' ? 0 : 500 });
+  }
+  await flush();
+  assert.deepEqual(reads, ['fetch']);
+  assert.equal(captured.length, 1);
+  assert.deepEqual(warnings, []);
+});
+
+test('reads responses served by a cache, whose encoded length is zero', async () => {
+  const { captured, emit } = await startTap();
+  emit('requestWillBeSent', { requestId: '1', request: { url: HOME } });
+  emit('responseReceived', { requestId: '1', response: { url: HOME, status: 200, fromServiceWorker: true } });
+  emit('loadingFinished', { requestId: '1', encodedDataLength: 0 });
+  await flush();
+  assert.equal(captured.length, 1);
+});
+
+test('stays quiet only about responses lost to a page change', async () => {
+  const load = emit => {
+    emit('responseReceived', { requestId: '1', response: { url: HOME, status: 200 } });
+    emit('loadingFinished', { requestId: '1' });
+  };
+  const left = await startTap((_, contents) => { contents.emit('did-navigate', {}, 'https://x.com/home'); return missing(); });
+  load(left.emit);
+  await flush();
+  assert.deepEqual(left.warnings, []);
+
+  const stayed = await startTap(missing);
+  load(stayed.emit);
+  await flush();
+  assert.match(stayed.warnings.join(), /Could not read timeline response HomeLatestTimeline No resource/);
+
+  const broken = await startTap((_, contents) => { contents.emit('did-navigate', {}, 'https://x.com/home'); return { body: '{', base64Encoded: false }; });
+  load(broken.emit);
+  await flush();
+  assert.equal(broken.warnings.length, 1, 'other failures are still reported');
+
+  left.tap.detach(1);
+  assert.equal(left.contents.listenerCount('did-navigate'), 0);
+});
+
+test('discards a response read for a page that X has already left', async () => {
+  let release;
+  const { captured, contents, emit, warnings } = await startTap(id => (
+    id === 'old' ? new Promise(resolve => { release = () => resolve(homeBody()); }) : homeBody()));
+  const respond = requestId => {
+    emit('requestWillBeSent', { requestId, request: { url: HOME, postData: '{"variables":{"count":20}}' } });
+    emit('responseReceived', { requestId, response: { url: HOME, status: 200 } });
+    emit('loadingFinished', { requestId });
+  };
+  respond('old');
+  contents.emit('did-navigate', {}, 'https://x.com/home');
+  respond('new');
+  await flush();
+  assert.equal(captured.length, 1);
+  release();
+  await flush();
+  assert.equal(captured.length, 1, 'the old page must not overwrite the new one');
+  assert.deepEqual(warnings, []);
+  // 移った後のページの応答は、続けて受け取る
+  respond('next');
+  await flush();
+  assert.equal(captured.length, 2);
+});
+
+test('a redirected request keeps its original variables', async () => {
+  const { captured, emit } = await startTap();
+  emit('requestWillBeSent', { requestId: '1', request: { url: HOME, postData: '{"variables":{"cursor":"OLDER"}}' } });
+  emit('requestWillBeSent', { requestId: '1', request: { url: HOME }, redirectResponse: { status: 302 } });
+  emit('responseReceived', { requestId: '1', response: { url: HOME, status: 200 } });
+  emit('loadingFinished', { requestId: '1' });
+  // 別のページへ転送されたものは読まない
+  emit('requestWillBeSent', { requestId: '2', request: { url: HOME } });
+  emit('requestWillBeSent', { requestId: '2', request: { url: 'https://x.com/login' }, redirectResponse: { status: 302 } });
+  emit('responseReceived', { requestId: '2', response: { url: 'https://x.com/login', status: 200 } });
+  emit('loadingFinished', { requestId: '2' });
+  await flush();
+  assert.deepEqual(captured.map(item => item.requestCursor), ['OLDER']);
+});
+
+test('reads seen posts and cursors in either spelling from the query or the body', () => {
+  const { requestKind } = require('../src/main/x-timeline-tap');
+  const query = variables => ({ url: `${HOME}?variables=${encodeURIComponent(JSON.stringify(variables))}` });
+  const body = variables => ({ url: HOME, postData: JSON.stringify({ variables }) });
+  for (const request of [query, body]) {
+    assert.deepEqual(requestKind(request({ seen_tweet_ids: ['1'] })), { cursor: '', partial: true });
+    assert.deepEqual(requestKind(request({ seenTweetIds: ['1'], cursor: 'A' })), { cursor: 'A', partial: true });
+    assert.deepEqual(requestKind(request({ seen_tweet_ids: [], cursor: 5 })), { cursor: '', partial: false });
+  }
+  assert.deepEqual(requestKind({ ...query({ seen_tweet_ids: ['1'] }), postData: '{"variables":{"count":20}}' }), { cursor: '', partial: true });
+  for (const postData of ['null', '[]', '"text"', '{"variables":null}']) {
+    assert.deepEqual(requestKind({ url: `${HOME}?variables=null`, postData }), { cursor: '', partial: false }, postData);
+  }
+});
+
+test('limits how much response data Chromium keeps for each hidden page', async () => {
+  const { enabled } = await startTap();
+  assert.deepEqual(enabled, [{ maxTotalBufferSize: 12 * 1024 * 1024, maxResourceBufferSize: 8 * 1024 * 1024 }]);
+});
+
+test('a response belongs to the page that requested it, even when its headers arrive after the page changed', async () => {
+  const { captured, contents, emit, warnings } = await startTap();
+  const request = requestId => emit('requestWillBeSent', { requestId, request: { url: HOME, postData: '{"variables":{"count":20}}' } });
+  const respond = requestId => {
+    emit('responseReceived', { requestId, response: { url: HOME, status: 200 } });
+    emit('loadingFinished', { requestId });
+  };
+  request('old');
+  request('redirected');
+  contents.emit('did-navigate', {}, 'https://x.com/home');
+  // 転送されても、最初に送ったページのもののまま
+  emit('requestWillBeSent', { requestId: 'redirected', request: { url: HOME }, redirectResponse: { status: 302 } });
+  request('new');
+  ['old', 'redirected'].forEach(respond);
+  await flush();
+  assert.deepEqual(captured, [], 'the old page must not fill the new one');
+  respond('new');
+  await flush();
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].firstPage, true);
+  assert.deepEqual(warnings, []);
 });

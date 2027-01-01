@@ -109,3 +109,29 @@ test('records which X operation was rate limited, without its URL', () => {
   assert.deepEqual(report.events.filter(event => event.type === 'rate-limit').map(event => event.operation), ['DataSaverMode']);
   assert.doesNotMatch(JSON.stringify(report), /SECRET|https/);
 });
+
+test('treats detail operations ending in Query as the same operation', () => {
+  const at = name => operation(`https://x.com/i/api/graphql/id/${name}?variables=1`);
+  assert.equal(at('TweetDetailQuery'), 'TweetDetail');
+  assert.equal(at('TweetResultByRestIdQuery'), 'TweetResultByRestId');
+  assert.equal(at('TweetResultsByRestIdsQuery'), 'TweetResultsByRestIds');
+  assert.equal(at('HomeTimelineQuery'), null);
+  assert.equal(operation('https://example.com/graphql/id/TweetDetailQuery'), null);
+});
+
+test('names a rate-limited operation the same way as the other records', () => {
+  const hooks = {};
+  const view = new EventEmitter();
+  view.id = 42;
+  view.getURL = () => 'https://x.com/home';
+  view.session = { webRequest: Object.fromEntries(['onSendHeaders', 'onCompleted', 'onErrorOccurred'].map(key => [key, (filter, callback) => { hooks[key] = callback; }])) };
+  let report;
+  const diagnostics = createXPageDiagnostics({ save: data => { report = data; }, setTimer: () => 1, clearTimer() {} });
+  diagnostics.attachContents(view);
+  for (const path of ['i/api/graphql/abc/TweetDetailQuery?variables=SECRET', 'i/api/graphql/abc/HomeTimelineQuery', 'i/api/graphql/broken']) {
+    hooks.onCompleted({ id: 1, webContentsId: 42, url: `https://x.com/${path}`, statusCode: 429 });
+  }
+  diagnostics.flush();
+  assert.deepEqual(report.events.filter(event => event.type === 'rate-limit').map(event => event.operation), ['TweetDetail', 'HomeTimeline', 'unknown']);
+  assert.deepEqual(report.events.filter(event => event.type === 'response').map(event => event.operation), ['TweetDetail']);
+});

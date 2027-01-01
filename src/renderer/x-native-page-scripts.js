@@ -113,6 +113,33 @@
     return `(${showNewListPosts.toString()})(document, setTimeout)`;
   }
 
+  // 開き直したばかりのページは、一覧が描かれるまで下へ送れない。描かれるのを待ってから末尾へ送る
+  async function scrollToEnd(windowLike, schedule, attempts = 30) {
+    const root = windowLike.document.documentElement;
+    for (let attempt = 0; attempt < attempts && root.scrollHeight <= windowLike.innerHeight * 1.5; attempt += 1) {
+      await new Promise(resolve => schedule(resolve, 150));
+    }
+    windowLike.scrollTo(0, root.scrollHeight);
+    return true;
+  }
+
+  function createScrollToEndScript() {
+    return `(${scrollToEnd.toString()})(window, setTimeout)`;
+  }
+
+  // 投稿欄が表示されたら true
+  async function waitForComposer(documentLike, schedule, attempts = 120) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (documentLike.querySelector('[data-testid="tweetTextarea_0"]')) return true;
+      await new Promise(resolve => schedule(resolve, 200));
+    }
+    return false;
+  }
+
+  function createWaitForComposerScript() {
+    return `(${waitForComposer.toString()})(document, setTimeout)`;
+  }
+
   // Runs in SocialDeck, not in X: whether a hidden page was sent to X's sign-in.
   function isLoginUrl(value) {
     if (/\/i\/flow\/(?:login|signup)|\/login(?:[/?#]|$)|\/logout(?:[/?#]|$)/.test(value || '')) return true;
@@ -124,13 +151,17 @@
     createFollowingRecentScript,
     createNotificationBadgeScript,
     createReadTabScript,
+    createScrollToEndScript,
     createSelectTabScript,
     createShowNewListPostsScript,
+    createWaitForComposerScript,
     isLoginUrl,
     readNotificationBadge,
     readSelectedTab,
+    scrollToEnd,
     selectFollowingRecent,
     selectHomeTab,
     showNewListPosts,
+    waitForComposer,
   };
 })(window);

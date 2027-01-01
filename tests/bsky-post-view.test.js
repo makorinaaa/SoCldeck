@@ -108,3 +108,9 @@ test('records the thread root on each post so a reply joins the right thread', (
   assert.match(root, /data-root-uri="at:\/\/post\/1" data-root-cid="cid-1"/);
   assert.match(reply, /data-root-uri="at:\/\/post\/root" data-root-cid="root-cid"/);
 });
+
+test('post images are decoded off the main thread', () => {
+  const view = loadPostView().createBlueskyPostView({ ui: { relTime: () => '' } });
+  const html = view.renderPost({ post: { ...POST, embed: { images: [{ thumb: 'https://cdn/thumb.jpg', fullsize: 'https://cdn/full.jpg', alt: '' }] } } });
+  assert.match(html, /<img src="https:\/\/cdn\/thumb\.jpg"[^>]* loading="lazy" decoding="async"/);
+});

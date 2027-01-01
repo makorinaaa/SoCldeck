@@ -15,21 +15,24 @@ function createStorage() {
   return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)) };
 }
 
-function setup({ storage = createStorage() } = {}) {
+function setup({ storage = createStorage(), attach = async () => true } = {}) {
   let clock = 1000;
   let captured = null;
   const timers = [];
   const sourceChanges = [];
+  const detached = [];
+  const received = [];
   const capture = load().createXNotificationCapture({
-    tap: { attach: async () => true, onCaptured: fn => { captured = fn; } },
+    tap: { attach, detach: async id => { detached.push(id); }, onCaptured: fn => { captured = fn; } },
     now: () => clock,
     storage,
     setTimeoutFn: fn => { timers.push(fn); return timers.length; },
     clearTimeoutFn: () => {},
     onSourceChange: partition => sourceChanges.push(partition),
+    onItems: partition => received.push(partition),
   });
   return {
-    capture, storage, timers, sourceChanges,
+    capture, storage, timers, sourceChanges, detached, received,
     tick: ms => { clock += ms; },
     emit: payload => captured({ operation: 'Notifications', requestCursor: '', ...payload }),
   };
@@ -150,4 +153,69 @@ test('X data arriving between misses keeps the account on X data', async () => {
   emit({ webContentsId: 7, notifications: [item] });
   assert.equal(capture.missed('persist:x-1'), 'captured');
   assert.equal(capture.mode('persist:x-1'), 'captured');
+});
+
+// ── アカウントを消した後 ──
+
+const ALICE = 'persist:x-0';
+const BOB = 'persist:x-1';
+
+test('a removed account gets nothing from the notification page it left open', async () => {
+  for (const [target, bobIsForgotten] of [[ALICE, false], [undefined, true]]) {
+    const { capture, emit, received, detached, sourceChanges } = setup();
+    await capture.attach(7, ALICE);
+    await capture.attach(8, BOB);
+    emit({ webContentsId: 7, notifications: [item] });
+    received.length = 0;
+    sourceChanges.length = 0;
+    capture.forget(target);
+    assert.deepEqual(detached, bobIsForgotten ? [7, 8] : [7]);
+
+    emit({ webContentsId: 7, notifications: [item] });
+    assert.deepEqual([received, sourceChanges], [[], []]);
+    assert.equal(capture.items(ALICE), null);
+    assert.equal(capture.mode(ALICE), 'unknown');
+
+    // 同じ partition を使う次のアカウントの通知は、新しく開いたページから受け取る
+    await capture.attach(9, ALICE);
+    emit({ webContentsId: 7, notifications: [item] });
+    assert.equal(capture.items(ALICE), null);
+    emit({ webContentsId: 9, notifications: [{ ...item, id: 'n9' }] });
+    assert.deepEqual([...capture.items(ALICE)].map(entry => entry.id), ['n9']);
+
+    emit({ webContentsId: 8, notifications: [item] });
+    assert.equal(capture.items(BOB) === null, bobIsForgotten);
+  }
+});
+
+test('a notification page still being attached when its account is removed is not registered', async () => {
+  for (const target of [ALICE, undefined]) {
+    const attaching = [];
+    const { capture, emit, received, detached } = setup({ attach: () => new Promise(resolve => attaching.push(resolve)) });
+    const old = capture.attach(7, ALICE);
+    capture.forget(target);
+    attaching[0](true);
+    assert.equal(await old, false);
+    assert.deepEqual(detached, [7]);
+    emit({ webContentsId: 7, notifications: [item] });
+    assert.deepEqual(received, []);
+    assert.equal(capture.items(ALICE), null);
+    const next = capture.attach(9, ALICE);
+    attaching[1](true);
+    assert.equal(await next, true);
+    emit({ webContentsId: 9, notifications: [item] });
+    assert.deepEqual(received, [ALICE]);
+  }
+});
+
+test('removing an account ends the waits for its notifications at once', async () => {
+  for (const target of [ALICE, undefined]) {
+    const { capture, emit } = setup();
+    await capture.attach(7, ALICE);
+    const waiting = capture.wait(ALICE, 1000);
+    capture.forget(target);
+    assert.equal(await waiting, null);
+    emit({ webContentsId: 7, notifications: [item] });
+    assert.equal(capture.last(ALICE), null);
+  }
 });
