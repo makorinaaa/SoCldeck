@@ -3,6 +3,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 $version = '8.1.2'
 $archiveSha256 = 'db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec'
@@ -34,6 +35,33 @@ function Test-InstalledVersion {
   }
 }
 
+# Use .NET directly: an inherited PSModulePath can make Windows PowerShell 5.1 load
+# the incompatible PowerShell 7 Archive module.
+function Expand-FfmpegArchiveEntry([string]$ArchivePath, [string]$DestinationPath) {
+  Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    $entry = $archive.Entries |
+      Where-Object { $_.FullName -match '(^|[\\/])bin[\\/]ffmpeg\.exe$' } |
+      Select-Object -First 1
+    if (-not $entry) { throw 'The verified FFmpeg archive did not contain bin/ffmpeg.exe.' }
+
+    $source = $entry.Open()
+    try {
+      $destination = [System.IO.File]::Create($DestinationPath)
+      try {
+        $source.CopyTo($destination)
+      } finally {
+        $destination.Dispose()
+      }
+    } finally {
+      $source.Dispose()
+    }
+  } finally {
+    $archive.Dispose()
+  }
+}
+
 if (-not $Force -and (Test-InstalledVersion)) {
   Write-Host "FFmpeg $version is already installed."
   exit 0
@@ -53,13 +81,10 @@ try {
     throw "FFmpeg archive checksum mismatch. Expected $archiveSha256, received $actualSha256."
   }
 
-  Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
-  $binary = Get-ChildItem -LiteralPath $extractPath -Recurse -Filter 'ffmpeg.exe' -File |
-    Where-Object { $_.FullName -match '[\\/]bin[\\/]ffmpeg\.exe$' } |
-    Select-Object -First 1
-  if (-not $binary) { throw 'The verified FFmpeg archive did not contain bin/ffmpeg.exe.' }
+  $extractedBinary = Join-Path $extractPath 'ffmpeg.exe'
+  Expand-FfmpegArchiveEntry $archivePath $extractedBinary
 
-  Copy-Item -LiteralPath $binary.FullName -Destination $targetPath -Force
+  Copy-Item -LiteralPath $extractedBinary -Destination $targetPath -Force
   if (-not (Test-InstalledVersion)) {
     Remove-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
     throw "Installed FFmpeg did not report the expected version $version."
